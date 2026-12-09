@@ -284,7 +284,7 @@ function normalizeLoadedData(key, body) {
 }
 function registerCloseReconciliation(register) {
   const result = state.lastRegisterClose;
-  if (!register || register.sessions?.[0] || !result ||
+  if (state.demo || !can("register.read") || !register || register.sessions?.[0] || !result ||
       result.status !== "CLOSED" || result.registerId !== register.id) return "";
   const fields = ["expectedCash", "closingCash", "cashVariance"];
   if (fields.some(key => result[key] === null || result[key] === undefined ||
@@ -300,6 +300,7 @@ function registerCloseReconciliation(register) {
 }
 async function load() {
   if (state.demo) {
+    state.lastRegisterClose = null;
     state.data = demoData();
     state.loadErrors = {};
     state.selectedRegister = "reg1";
@@ -342,6 +343,7 @@ async function load() {
     !state.data.registers?.some((r) => r.id === state.selectedRegister)
   )
     state.selectedRegister = state.data.registers?.[0]?.id || "";
+  if (!can("register.read") || state.loadErrors.registers) state.lastRegisterClose = null;
   // Reopen an existing close receipt after refresh without creating a new sale
   // or closing another register session. Server authorization still applies.
   const register = currentRegister();
@@ -349,7 +351,7 @@ async function load() {
       state.lastRegisterClose?.registerId !== register.id) {
     const sale = (state.data.sales || []).find(row =>
       row.registerId === register.id && row.registerSessionId);
-    if (sale) {
+    if (sale && !state.loadErrors.sales && !state.loadErrors.registers) {
       try {
         const receipt = await api(`/v1/register-sessions/${encodeURIComponent(sale.registerSessionId)}/reconciliation`);
         if (receipt.session?.status === "CLOSED" && receipt.session.registerId === register.id)
@@ -1724,6 +1726,7 @@ document.addEventListener("submit", async (event) => {
             body: JSON.stringify({ openingFloat: Number(v.get("float")) }),
           },
         );
+        state.lastRegisterClose = null;
         break;
       case "close-form": {
         const r = currentRegister();

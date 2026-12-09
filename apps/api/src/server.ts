@@ -8,11 +8,13 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createHash, createHmac } from 'node:crypto';
 import { config, corsOrigins } from './lib/config.js';
+import { posPlatformSecret } from './lib/platform-signature.js';
 import { prisma } from './lib/prisma.js';
 import { AppError } from './lib/errors.js';
-import { issuePosSession, registerAuth, verifyHubAccessToken } from './modules/auth/plugin.js';
+import { issuePosSession, registerAuth, verifyHubAccessToken, verifyPosHubLineage } from './modules/auth/plugin.js';
 import { catalogueRoutes } from './modules/catalogue/routes.js';
 import { inventoryRoutes } from './modules/inventory/routes.js';
+import {tiquetJobStockRoutes} from './modules/inventory/tiquetJobStockRoutes.js';
 import { transferRoutes } from './modules/inventory/transfers.js';
 import { technicianRoutes } from './modules/technician/routes.js';
 import { salesRoutes } from './modules/sales/routes.js';
@@ -117,7 +119,7 @@ app.post('/auth/launch', async (request, reply) => {
   const payload = JSON.stringify({ product: 'pos', ticket: body.ticket });
   const timestamp = String(Date.now());
   const digest = createHash('sha256').update(payload).digest('hex');
-  const signature = createHmac('sha256', config.V79_PLATFORM_SHARED_SECRET).update(`POST\n${pathname}\n${timestamp}\n${digest}`).digest('hex');
+  const signature = createHmac('sha256', posPlatformSecret(config)).update(`POST\n${pathname}\n${timestamp}\n${digest}`).digest('hex');
   try {
     const response = await fetch(new URL(pathname, config.HUB_INTERNAL_URL), {
       method: 'POST',
@@ -130,7 +132,8 @@ app.post('/auth/launch', async (request, reply) => {
     if (!launch.token || !launch.tenantId) return reply.code(502).send({ error: 'Hub returned an invalid POS launch' });
     const verified = await verifyHubAccessToken(launch.token);
     if (verified.payload.tenant_id !== launch.tenantId || !verified.payload.sub) return reply.code(502).send({ error: 'Hub POS identity mismatch' });
-    const session = await issuePosSession(verified.payload.sub, launch.tenantId);
+    if (!(await verifyPosHubLineage(verified.payload.hub_session_id,launch.tenantId,verified.payload.sub))) return reply.code(401).send({error:'Verified Hub session required'});
+    const session = await issuePosSession(verified.payload.sub, launch.tenantId,verified.payload.hub_session_id);
     reply.header('set-cookie', sessionCookie(session, posSessionMaxAge));
     reply.header('cache-control', 'no-store');
     return { connected: true, expiresIn: posSessionMaxAge };
@@ -146,7 +149,8 @@ app.post('/auth/exchange', async (request, reply) => {
   try {
     const verified = await verifyHubAccessToken(header.slice(7));
     if (!verified.payload.sub || typeof verified.payload.tenant_id !== 'string') return reply.code(401).send({ error: 'Hub POS identity is incomplete' });
-    const session = await issuePosSession(verified.payload.sub, verified.payload.tenant_id);
+    if (!(await verifyPosHubLineage(verified.payload.hub_session_id,verified.payload.tenant_id,verified.payload.sub))) return reply.code(401).send({error:'Verified Hub session required'});
+    const session = await issuePosSession(verified.payload.sub, verified.payload.tenant_id,verified.payload.hub_session_id);
     reply.header('set-cookie', sessionCookie(session, posSessionMaxAge));
     reply.header('cache-control', 'no-store');
     return { connected: true, tenantId: verified.payload.tenant_id, expiresIn: posSessionMaxAge };
@@ -175,6 +179,7 @@ await reportRoutes(app);
 await trendRoutes(app);
 await auditRoutes(app);
 await inventoryRoutes(app);
+await tiquetJobStockRoutes(app);
 await stockCountRoutes(app);
 await transferRoutes(app);
 await technicianRoutes(app);
@@ -205,7 +210,11 @@ app.setErrorHandler((error, request, reply) => {
   return reply.code(500).send({ code: 'INTERNAL_ERROR', message: 'Unexpected server error' });
 });
 
+const dashboardModule = await import('../../../dashboard-events/postgres-dashboard-outbox.mjs');
+const dashboardProducer = await dashboardModule.startPgDashboard('pos', dashboardModule.prismaAdapter(prisma));
+
 const close = async () => {
+  dashboardProducer?.stop();
   await app.close();
   await prisma.$disconnect();
 };

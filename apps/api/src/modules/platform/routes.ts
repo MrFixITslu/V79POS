@@ -3,7 +3,7 @@ import { ShipmentStatus } from '@prisma/client';
 import { z } from 'zod';
 import { prisma } from '../../lib/prisma.js';
 import { config } from '../../lib/config.js';
-import { verifyPlatformSignature } from '../../lib/platform-signature.js';
+import { verifyPlatformSignature, posInboundPlatformSecret, POS_ORG_NAME_SYNC_PATH } from '../../lib/platform-signature.js';
 import { builtInRoleKeys } from '../auth/context.js';
 import { applyHubOrgNameSync, hubOrgNameSchema, HubOrgNameConflict } from './organization-name-sync.js';
 import { canHubDeactivatePosRole, defaultHubTeamLocationCode, hubTeamRoles, posRoleForHubTeamRole } from './team-provisioning.js';
@@ -32,12 +32,12 @@ export async function platformRoutes(app: FastifyInstance) {
     const body = request.method === 'GET' ? '' : JSON.stringify(request.body ?? {});
     if (request.headers['x-v79-service-id'] !== 'v79-hub' || !verifyPlatformSignature({
       method: request.method, pathname, timestamp: String(request.headers['x-v79-timestamp'] ?? ''),
-      signature: String(request.headers['x-v79-signature'] ?? ''), body, secret: config.V79_PLATFORM_SHARED_SECRET
+      signature: String(request.headers['x-v79-signature'] ?? ''), body, secret: posInboundPlatformSecret(pathname, config)
     })) return reply.code(401).send({ error: 'Invalid V79 platform signature.' });
   });
 
   // HMAC authentication is enforced by the existing platform preHandler.
-  app.post('/api/platform/organization/name/sync', async (request, reply) => {
+  app.post(POS_ORG_NAME_SYNC_PATH, async (request, reply) => {
     reply.header('cache-control', 'no-store');
     const body = hubOrgNameSchema.parse(request.body);
     try {

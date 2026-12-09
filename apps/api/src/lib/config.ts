@@ -14,7 +14,9 @@ const schema = z.object({
   POS_SESSION_HOURS: z.coerce.number().int().min(1).max(24).default(8),
   V79_PLATFORM_SHARED_SECRET: z.string().default(''),
   V79_POS_PLATFORM_SHARED_SECRET: z.string().default(''),
+  V79_ORG_NAME_POS_SECRET: z.string().default(''),
   V79_ENTITLEMENT_RECHECK_ENABLED: z.enum(['0', '1']).default('0'),
+  V79_POS_SESSION_BINDING_ENABLED: z.enum(['0', '1']).default('0'),
   CORS_ORIGINS: z.string().default(''),
   REPLENISHMENT_INTERVAL_MINUTES: z.coerce.number().int().min(5).default(60),
   LOG_LEVEL: z.string().default('info'),
@@ -35,6 +37,9 @@ if (parsed.NODE_ENV === 'production') {
       (parsed.V79_POS_PLATFORM_SHARED_SECRET || parsed.V79_PLATFORM_SHARED_SECRET).length < 32) {
     throw new Error('Hub POS entitlement revalidation requires a 32+ character service secret');
   }
+}
+if (parsed.V79_POS_SESSION_BINDING_ENABLED === '1' && (parsed.AUTH_MODE !== 'hub' || parsed.V79_ENTITLEMENT_RECHECK_ENABLED !== '1' || (parsed.V79_POS_PLATFORM_SHARED_SECRET || parsed.V79_PLATFORM_SHARED_SECRET).length < 32)) {
+ throw new Error('POS Hub session binding requires Hub auth and signed entitlement validation');
 }
 export const config = parsed;
 export const corsOrigins = config.CORS_ORIGINS.split(',').map(v => v.trim()).filter(Boolean);
