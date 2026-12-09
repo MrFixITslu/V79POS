@@ -17,5 +17,14 @@
   "dependencies": {
     "prisma": "^6.0.0",
     "@prisma/client": "^6.0.0"
+  },
+  "pnpm": {
+    "overrides": {
+      "fastify@5.12.5": "5.12.6",
+      "fast-uri@3.1.8": "3.1.9",
+      "fast-uri@4.2.1": "4.2.3",
+      "@prisma/config@6.19.3>effect": "3.22.1",
+      "@prisma/config@6.19.3>deepmerge-ts": "8.0.0"
+    }
   }
 }
