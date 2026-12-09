@@ -11,7 +11,11 @@ RUN pnpm db:generate && pnpm build
 
 # Prisma CLI remains a production dependency for the existing migration job.
 FROM build AS production-deps
-RUN CI=true pnpm install --prod --offline --frozen-lockfile --ignore-scripts && pnpm db:generate
+# Start from empty dependency directories inside this disposable build stage.
+# Retain the content-addressed pnpm cache, compiled application and migration schema.
+RUN rm -rf /app/node_modules /app/apps/api/node_modules /app/packages/domain/node_modules && \
+    CI=true pnpm install --prod --offline --frozen-lockfile --ignore-scripts && pnpm db:generate && \
+    test -z "$(find /app/node_modules/.pnpm -maxdepth 1 -type d \( -name 'vitest@*' -o -name 'vite@*' -o -name 'tinypool@*' -o -name '@vitest+*' \) -print)"
 
 FROM ${NODE_BASE} AS runtime
 WORKDIR /app
