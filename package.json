@@ -14,7 +14,7 @@
     "db:deploy": "prisma migrate deploy",
     "db:validate": "prisma validate"
   },
-  "devDependencies": {
+  "dependencies": {
     "prisma": "^6.0.0",
     "@prisma/client": "^6.0.0"
   }
