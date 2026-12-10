@@ -1311,6 +1311,7 @@ model Device {
   register Register? @relation(fields: [registerId], references: [id], onDelete: SetNull)
   sales    Sale[]
   offlineRegisterLeases OfflineRegisterLease[]
+  offlineRecoveryIncidents OfflineRecoveryIncident[]
 
   @@unique([tenantId, deviceKey])
   @@index([tenantId, active])
@@ -1329,6 +1330,28 @@ model CatalogRevision {
 
   @@unique([tenantId, revision])
   @@index([tenantId, createdAt])
+}
+
+// Separate append-only reviewed recovery evidence; never a fabricated sale.
+model OfflineRecoveryIncident {
+  id String @id @default(cuid())
+  tenantId String
+  leaseId String
+  deviceId String
+  registerSessionId String
+  proposedBy String
+  evidence Json
+  fingerprint String
+  createdAt DateTime @default(now())
+  resolvedAt DateTime?
+  resolvedBy String?
+  founderApprovalId String? @unique
+  result Json?
+  lease OfflineRegisterLease @relation(fields: [leaseId], references: [id], onDelete: Restrict)
+  device Device @relation(fields: [deviceId], references: [id], onDelete: Restrict)
+  registerSession RegisterSession @relation(fields: [registerSessionId], references: [id], onDelete: Restrict)
+  @@unique([tenantId, leaseId, fingerprint])
+  @@index([tenantId, leaseId, resolvedAt])
 }
 
 model CatalogSnapshotItem {
@@ -1681,6 +1704,7 @@ model RegisterSession {
   cashMovements CashMovement[]
   payments Payment[]
   offlineRegisterLeases OfflineRegisterLease[]
+  offlineRecoveryIncidents OfflineRecoveryIncident[]
 
   @@index([tenantId, registerId, status])
   @@index([tenantId, locationId, openedAt])
@@ -1835,6 +1859,7 @@ model OfflineRegisterLease {
   device Device @relation(fields: [deviceId], references: [id], onDelete: Restrict)
   revision CatalogRevision @relation(fields: [tenantId, catalogRevision], references: [tenantId, revision], onDelete: Restrict)
 
+  recoveryIncidents OfflineRecoveryIncident[]
   @@unique([tenantId, catalogRevision])
   @@index([tenantId, registerSessionId, reconciledAt], map: "offline_lease_session_idx")
   @@index([tenantId, deviceId, reconciledAt], map: "offline_lease_device_idx")

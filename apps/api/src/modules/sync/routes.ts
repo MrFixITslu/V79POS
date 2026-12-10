@@ -18,6 +18,7 @@ export async function syncRoutes(app: FastifyInstance) {
       const existing = await tx.device.findUnique({ where: { tenantId_deviceKey: { tenantId, deviceKey: body.deviceKey } } });
       if (existing) {
         assertLocationAccess(request, existing.locationId);
+        if(!existing.active&&await tx.offlineRecoveryIncident.count({where:{tenantId,deviceId:existing.id,resolvedAt:{not:null}}}))throw conflict('Recovered lost device cannot be reactivated; enrol a new device');
         const nextRegisterId = body.registerId ?? existing.registerId;
         if (existing.locationId !== body.locationId || existing.registerId !== nextRegisterId) {
           const unresolved = await tx.offlineRegisterLease.count({ where: { tenantId, deviceId: existing.id, reconciledAt: null } });

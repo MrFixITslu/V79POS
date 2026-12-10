@@ -10,7 +10,7 @@ import { writeAudit } from '../../lib/audit.js';
 
 const D = (v: Prisma.Decimal.Value) => new Prisma.Decimal(v);
 
-async function expectedCash(tx: Prisma.TransactionClient, sessionId: string) {
+export async function expectedCash(tx: Prisma.TransactionClient, sessionId: string) {
   const session = await tx.registerSession.findUnique({ where: { id: sessionId } });
   if (!session) throw notFound('Register session not found');
 
