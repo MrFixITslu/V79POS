@@ -1,5 +1,5 @@
 import { renderKpiReports } from './reports-ui.js';
-import { deviceKey, getDevice, saveDevice, queueCashSale, pendingSales, hasPendingRegisterSales, markConflict, removeSale, exportCashRecovery, importCashRecovery } from './offline-sales.js';
+import { deviceKey, getDevice, saveDevice, queueCashSale, pendingSales, hasPendingRegisterSales, markConflict, removeSale, exportCashRecovery, importCashRecovery, claimDevice, freezeOfflineRegister } from './offline-sales.js';
 
 // Apply only an explicit saved preference; new visitors use the shared light theme.
 try {
@@ -650,25 +650,27 @@ async function prepareOfflineCash() {
     if (!sameRegister()) return;
     if (!record) {
       if (!can("devices.manage")) throw Error("An administrator must register this browser for offline sales first.");
-      const deviceKeyValue = crypto.randomUUID() + crypto.randomUUID();
+      record = await claimDevice(tenantId, register.id);
+    }
+    if (!sameRegister()) return;
+    if (!record.registered && !record.snapshot) {
+      if (!can("devices.manage")) throw Error("An administrator must register this browser for offline sales first.");
       await api("/v1/devices", { method: "POST", body: JSON.stringify({
-        name: "POS browser " + register.name, deviceKey: deviceKeyValue,
+        name: "POS browser " + register.name, deviceKey: record.deviceKey,
         locationId: register.locationId, registerId: register.id
       }) });
-      record = { key: deviceKey(tenantId, register.id), deviceKey: deviceKeyValue };
-      await saveDevice(record);
+      record = await saveDevice({...record,registered:true});
     }
     if (!sameRegister()) return;
     const snapshot = await api("/v1/sync/bootstrap", {
       method: "POST", body: JSON.stringify({ deviceKey: record.deviceKey })
     });
-    if (snapshot.device.locationId !== register.locationId || snapshot.device.registerId !== register.id)
-      throw Error("Registered offline device does not match this register.");
-    record.snapshot = snapshot;
-    await saveDevice(record);
+    if (snapshot.device.locationId !== register.locationId || snapshot.device.registerId !== register.id || snapshot.registerSessionId !== sessionId)
+      throw Error("Registered offline device does not match this register session.");
+    record = await saveDevice({...record,registered:true,snapshot});
     if (!sameRegister()) return;
     state.offlineDevice = record;
-    toast("Offline cash catalogue prepared");
+    toast(record.frozen ? "Offline queue frozen; finish reconciliation before preparing again." : "Offline cash catalogue prepared");
   } finally {
     state.busy = false;
     if (sameRegister()) render();
@@ -676,7 +678,7 @@ async function prepareOfflineCash() {
 }
 function offlineEstimate() {
   const snapshot = state.offlineDevice?.snapshot;
-  if (!snapshot || !/^[a-f0-9]{64}$/.test(snapshot.catalogueProof || "") || state.offlineDevice.key !== deviceKey(state.tenant, state.selectedRegister) ||
+  if (!snapshot || state.offlineDevice.frozen || snapshot.registerSessionId!==currentRegister()?.sessions?.[0]?.id || !/^[a-f0-9]{64}$/.test(snapshot.catalogueProof || "") || state.offlineDevice.key !== deviceKey(state.tenant, state.selectedRegister) ||
       !(new Date(snapshot.expiresAt).getTime() > Date.now()))
     throw Error("Offline catalogue expired. Reconnect and prepare it again.");
   const lines = state.cart.map(item => {
@@ -767,6 +769,26 @@ async function syncOfflineCash() {
     if (sameWorkspace()) render();
   }
 }
+async function reconcileOfflineRegister() {
+  if(state.demo||!state.me||!can("sales.create")||state.busy) return;
+  const current=verifiedScope(), tenantId=state.tenant, register=currentRegister(), snapshot=state.offlineDevice?.snapshot;
+  if(!register||!snapshot||snapshot.registerSessionId!==register.sessions?.[0]?.id)
+    throw Error("Prepare or recover the issued device snapshot before reconciliation.");
+  state.busy=true;
+  try {
+    const record=await freezeOfflineRegister(tenantId,register.id,snapshot.registerSessionId,snapshot.revision);
+    if(!current())return;
+    if(currentRegister()?.id===register.id)state.offlineDevice=record;
+    const receipt=await api("/v1/sync/reconcile-register",{method:"POST",body:JSON.stringify({
+      deviceKey:record.deviceKey,catalogRevision:snapshot.revision,registerSessionId:snapshot.registerSessionId,
+      catalogueProof:snapshot.catalogueProof,queueFrozenAndEmpty:true
+    })});
+    if(receipt.ok!==true||receipt.state!=="reconciled"||receipt.deviceId!==snapshot.device.id||
+      receipt.registerSessionId!==snapshot.registerSessionId||receipt.catalogRevision!==snapshot.revision)
+      throw Error("Reconciliation acknowledgement not verified. Queue remains frozen; retry.");
+    if(current())toast("Offline device reconciled. Other issued devices must also reconcile before register close.");
+  } finally {state.busy=false;if(current())render();}
+}
 function register() {
   if (!can("sales.create"))
     return header("Register", "Checkout and tender") + needs("sales.create");
@@ -792,7 +814,7 @@ function register() {
         ? `<div class="notice warn">Register is closed. Open it before taking payments.</div>`
         : `<div class="notice">${h(r.name)} is open · sales are recorded at ${h(r.location?.name)}</div>`) +
     registerCloseReconciliation(r) +
-    (!state.demo && r ? `<div class="notice"><strong>Offline cash</strong> · ${state.offlineDevice?.snapshot && new Date(state.offlineDevice.snapshot.expiresAt).getTime() > Date.now() ? "Catalogue ready until " + h(new Date(state.offlineDevice.snapshot.expiresAt).toLocaleString("en-LC")) : "Prepare a catalogue while online"} · ${h(state.pendingOffline.length)} sale(s) pending sync.<div class="actions"><button class="btn" data-action="prepare-offline" ${open ? "" : "disabled"}>Prepare offline cash</button><button class="btn" data-action="sync-offline" ${state.pendingOffline.length ? "" : "disabled"}>Sync pending sales</button></div>${state.pendingOffline.filter(row => row.conflict).map(row => `<p role="alert">Sale ${h(row.clientReference)} needs review: ${h(row.conflict)}</p>`).join("")}<small>Only cash received can be queued. Keep this tab open during an outage; pending sales are stored in this browser until accepted by the server. Do not clear site data before reconciliation.</small></div>` : "") +
+    (!state.demo && r ? `<div class="notice"><strong>Offline cash</strong> · ${state.offlineDevice?.snapshot && !state.offlineDevice.frozen && state.offlineDevice.snapshot.registerSessionId===currentRegister()?.sessions?.[0]?.id && new Date(state.offlineDevice.snapshot.expiresAt).getTime() > Date.now() ? "Catalogue ready until " + h(new Date(state.offlineDevice.snapshot.expiresAt).toLocaleString("en-LC")) : "Prepare a catalogue while online"} · ${h(state.pendingOffline.length)} sale(s) pending sync.<div class="actions"><button class="btn" data-action="prepare-offline" ${open ? "" : "disabled"}>Prepare offline cash</button><button class="btn" data-action="reconcile-offline" ${open && state.offlineDevice?.snapshot ? "" : "disabled"}>Reconcile this offline device</button><button class="btn" data-action="sync-offline" ${state.pendingOffline.length ? "" : "disabled"}>Sync pending sales</button></div>${state.pendingOffline.filter(row => row.conflict).map(row => `<p role="alert">Sale ${h(row.clientReference)} needs review: ${h(row.conflict)}</p>`).join("")}<small>Only cash received can be queued. Keep this tab open during an outage; pending sales are stored in this browser until accepted by the server. Do not clear site data before reconciliation.</small></div>` : "") +
     `<div class="register-layout"><section class="card"><div class="row"><h2>Catalogue</h2><span class="muted">${matching.length} items</span></div><input class="search" id="product-search" type="search" placeholder="Search name, SKU or barcode" aria-label="Search products" value="${h(state.search)}"><div class="product-grid">${
       matching
         .map((v) => {
@@ -811,7 +833,7 @@ function register() {
             })
             .join("")
         : empty("Tap a product to add it to this sale.")
-    }<hr class="divider"><div class="row"><span>Subtotal</span><strong>${cash(t.subtotal)}</strong></div><div class="row"><span>Estimated tax</span><strong>${cash(t.tax)}</strong></div><hr class="divider"><div class="row total"><span>Total</span><span>${cash(t.total)}</span></div><p class="footnote">Final pricing and tax are calculated by the server at checkout.</p><button class="btn primary" data-action="checkout" style="width:100%" ${!state.cart.length || !open || state.busy ? "disabled" : ""}>Charge ${cash(t.total)} →</button>${!state.demo && state.offlineDevice?.snapshot && new Date(state.offlineDevice.snapshot.expiresAt).getTime() > Date.now() ? `<button class="btn" data-action="offline-checkout" style="width:100%" ${!state.cart.length || !open || state.busy ? "disabled" : ""}>Save cash sale offline</button>` : ""}</aside></div>`
+    }<hr class="divider"><div class="row"><span>Subtotal</span><strong>${cash(t.subtotal)}</strong></div><div class="row"><span>Estimated tax</span><strong>${cash(t.tax)}</strong></div><hr class="divider"><div class="row total"><span>Total</span><span>${cash(t.total)}</span></div><p class="footnote">Final pricing and tax are calculated by the server at checkout.</p><button class="btn primary" data-action="checkout" style="width:100%" ${!state.cart.length || !open || state.busy ? "disabled" : ""}>Charge ${cash(t.total)} →</button>${!state.demo && state.offlineDevice?.snapshot && !state.offlineDevice.frozen && state.offlineDevice.snapshot.registerSessionId===currentRegister()?.sessions?.[0]?.id && new Date(state.offlineDevice.snapshot.expiresAt).getTime() > Date.now() ? `<button class="btn" data-action="offline-checkout" style="width:100%" ${!state.cart.length || !open || state.busy ? "disabled" : ""}>Save cash sale offline</button>` : ""}</aside></div>`
   );
 }
 function products() {
@@ -2321,6 +2343,10 @@ root.addEventListener("click", async (event) => {
       break;
     case "prepare-offline":
       try { await prepareOfflineCash(); }
+      catch (error) { toast(error.message, true); }
+      break;
+    case "reconcile-offline":
+      try { await reconcileOfflineRegister(); }
       catch (error) { toast(error.message, true); }
       break;
     case "sync-offline":

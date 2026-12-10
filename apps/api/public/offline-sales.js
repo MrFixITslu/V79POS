@@ -33,13 +33,78 @@ export async function getDevice(tenantId, registerId) {
   return operation('devices', 'readonly', store => store.get(deviceKey(tenantId, registerId)));
 }
 export async function saveDevice(record) {
-  return operation('devices', 'readwrite', store => store.put(record));
+  const db=await database();
+  try {
+    return await new Promise((resolve,reject)=>{
+      const tx=db.transaction('devices','readwrite'),store=tx.objectStore('devices'),req=store.get(record.key);
+      let saved;
+      req.onsuccess=()=>{
+        const current=req.result, incoming=record.snapshot?.revision??0, present=current?.snapshot?.revision??0;
+        // Do not replace a newer snapshot or thaw a frozen copy of the same one.
+        saved=current&&(current.deviceKey!==record.deviceKey||present>incoming)?current:
+          {...record,frozen:!!(current?.frozen&&present===incoming)};
+        store.put(saved);
+      };
+      tx.oncomplete=()=>resolve(saved);tx.onerror=()=>reject(tx.error);tx.onabort=()=>reject(tx.error);
+    });
+  } finally {db.close();}
+}
+export async function claimDevice(tenantId,registerId) {
+  const db=await database(), key=deviceKey(tenantId,registerId);
+  try {
+    return await new Promise((resolve,reject)=>{
+      const tx=db.transaction('devices','readwrite'),store=tx.objectStore('devices'),req=store.get(key);
+      let record;
+      req.onsuccess=()=>{
+        record=req.result;
+        if(!record){record={key,deviceKey:crypto.randomUUID()+crypto.randomUUID(),registered:false};store.add(record);}
+      };
+      tx.oncomplete=()=>resolve(record);tx.onerror=()=>reject(tx.error);tx.onabort=()=>reject(tx.error);
+    });
+  } finally {db.close();}
 }
 export async function queueCashSale(record) {
-  // The reference is the IndexedDB primary key; never overwrite a pending sale.
-  if (await operation('sales', 'readonly', store => store.get(record.clientReference)))
-    throw Error('This sale reference is already queued. Reconcile it before creating another sale.');
-  return operation('sales', 'readwrite', store => store.add(record));
+  // Cross-tab capture and freeze use the same atomic IndexedDB stores.
+  const db=await database(), b=record.body;
+  try {
+    return await new Promise((resolve,reject)=>{
+      const tx=db.transaction(['devices','sales'],'readwrite'),devices=tx.objectStore('devices'),sales=tx.objectStore('sales');
+      const req=devices.get(deviceKey(record.tenantId,b.registerId));
+      let failure;
+      req.onsuccess=()=>{
+        const device=req.result,snapshot=device?.snapshot;
+        if(!snapshot||device.frozen||snapshot.device?.id!==b.deviceId||
+          snapshot.registerSessionId!==b.registerSessionId||snapshot.revision!==b.catalogRevision||
+          snapshot.catalogueProof!==b.catalogueProof||!(Date.parse(snapshot.expiresAt)>Date.now())){
+          failure=Error('Offline catalogue changed or is frozen. Reconnect before accepting cash.');tx.abort();return;
+        }
+        sales.add(record);
+      };
+      tx.oncomplete=()=>resolve();tx.onerror=()=>reject(tx.error);tx.onabort=()=>reject(failure||tx.error||Error('Sale reference already queued or storage unavailable.'));
+    });
+  } finally {db.close();}
+}
+export async function freezeOfflineRegister(tenantId,registerId,sessionId,revision) {
+  const db=await database();
+  try {
+    return await new Promise((resolve,reject)=>{
+      const tx=db.transaction(['devices','sales'],'readwrite'),devices=tx.objectStore('devices'),sales=tx.objectStore('sales');
+      const req=devices.get(deviceKey(tenantId,registerId));let frozen,failure;
+      const fail=message=>{failure=Error(message);tx.abort();};
+      req.onsuccess=()=>{
+        const record=req.result;
+        if(!record?.snapshot||record.snapshot.registerSessionId!==sessionId||record.snapshot.revision!==revision)
+          return fail('Offline device snapshot changed. Refresh before reconciliation.');
+        const pending=sales.getAll();
+        pending.onsuccess=()=>{
+          if(pending.result.some(row=>row.tenantId===tenantId&&row.body?.registerId===registerId))
+            return fail('This browser still holds pending register sales. Sync or reconcile them first.');
+          frozen={...record,frozen:true};devices.put(frozen);
+        };
+      };
+      tx.oncomplete=()=>resolve(frozen);tx.onerror=()=>reject(tx.error);tx.onabort=()=>reject(failure||tx.error||Error('Could not freeze local queue.'));
+    });
+  } finally {db.close();}
 }
 export async function pendingSales(tenantId, userId) {
   const all = await operation('sales', 'readonly', store => store.getAll());
