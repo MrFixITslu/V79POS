@@ -64,7 +64,7 @@ export async function lostDeviceRecoveryRoutes(app:FastifyInstance){
    if(new Set(recovered.map(r=>r.productVariantId)).size!==recovered.length||recovered.length!==current.reservations.length||
       recovered.some(r=>{const prior=current.reservations.find(x=>x.productVariantId===r.productVariantId);return !prior||new Prisma.Decimal(r.quantity).gt(prior.quantity);}))
     throw conflict('Count every remaining allocation; excess or ambiguous stock requires separate review');
-   const evidence={incidentReference:b.incidentReference,cashCount:b.cashCount,cashEvidence:b.cashEvidence,stockEvidence:b.stockEvidence,postedSalesEvidence:b.postedSalesEvidence,recovered,position:current};
+   const evidence={incidentReference:b.incidentReference,cashCount:b.cashCount,cashEvidence:b.cashEvidence,stockEvidence:b.stockEvidence,postedSalesEvidence:b.postedSalesEvidence,recovered,position:current,postExpiryCount:lease.revision.expiresAt.getTime()<=Date.now()};
    const fingerprint=digest([lease.tenantId,lease.id,lease.deviceId,lease.registerSessionId,request.auth.userId,evidence]);
    const prior=await tx.offlineRecoveryIncident.findUnique({where:{tenantId_leaseId_fingerprint:{tenantId:lease.tenantId,leaseId:lease.id,fingerprint}}});
    if(prior)return prior;
@@ -87,7 +87,7 @@ export async function lostDeviceRecoveryRoutes(app:FastifyInstance){
    const lease=await exactLease(tx,request,incident.leaseId);
    if(incident.resolvedAt){if(incident.founderApprovalId!==a.approvalId)throw conflict('Incident already resolved');return incident.result;}
    if(a.issuedAt>Date.now()+5000||a.expiresAt<=Date.now()||incident.proposedBy===a.approverScopedUserId||
-    lease.issuedBy===a.approverScopedUserId||request.auth.userId!==incident.proposedBy||lease.reconciledAt||lease.device.active||lease.registerSession.status!=='OPEN'||lease.revision.expiresAt.getTime()>Date.now())
+    lease.issuedBy===a.approverScopedUserId||request.auth.userId!==incident.proposedBy||lease.reconciledAt||lease.device.active||lease.registerSession.status!=='OPEN'||lease.revision.expiresAt.getTime()>Date.now()||incident.createdAt.getTime()<lease.revision.expiresAt.getTime())
     throw conflict('Current independent manager and founder approval required');
    const evidence=incident.evidence as unknown as {position:Awaited<ReturnType<typeof position>>;recovered:{productVariantId:string;quantity:number}[];cashCount:number};
    const current=await position(tx,lease);

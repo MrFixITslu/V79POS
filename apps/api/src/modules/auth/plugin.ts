@@ -92,6 +92,8 @@ export async function registerAuth(app: FastifyInstance) {
     }
 
     const identity = await userFromRequest(request);
+    const expectedUser = String(request.headers['x-v79-expected-user'] ?? '').trim();
+    if (expectedUser && expectedUser !== identity.userId) throw unauthorized('Authenticated cashier changed');
     const requestedTenant = String(request.headers['x-v79-tenant-id'] ?? '').trim();
     if (identity.tokenTenantId && requestedTenant && identity.tokenTenantId !== requestedTenant) {
       throw unauthorized('Tenant selection does not match the authenticated token');

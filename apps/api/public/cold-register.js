@@ -52,7 +52,7 @@ async function hold(){
 function lock(){data=null;secret=null;record=null;onlineMe=null;view.replaceChildren();releaseLock?.();releaseLock=null;void showLocked();}
 async function run(fn){if(busy)return;busy=true;controls.querySelectorAll('button').forEach(b=>b.disabled=true);view.querySelectorAll('button').forEach(b=>b.disabled=true);
  try{await fn();}catch(e){msg(e instanceof Error?e.message:'Operation unavailable',true);}finally{busy=false;if(document.visibilityState==='hidden'&&data){lock();return;}controls.querySelectorAll('button').forEach(b=>b.disabled=false);view.querySelectorAll('button').forEach(b=>b.disabled=false);}}
-async function api(path,body){const r=await fetch(path,{credentials:'same-origin',cache:'no-store',redirect:'error',...(body===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})});
+async function api(path,body){const expected=data||onlineMe,headers=expected?{'x-v79-tenant-id':expected.tenantId,'x-v79-expected-user':expected.userId}:{};const r=await fetch(path,{credentials:'same-origin',cache:'no-store',redirect:'error',headers:{...headers,...(body===undefined?{}:{'Content-Type':'application/json'})},...(body===undefined?{}:{method:'POST',body:JSON.stringify(body)})});
  const result=await r.json().catch(()=>({}));if(!r.ok)throw Error(result.message||result.error||'Online verification required');return result;}
 async function checkOnline(){const me=await api('/v1/me');if(data&&(me.tenantId!==data.tenantId||me.userId!==data.userId))throw Error('Original enrolled cashier and workspace required');return me;}
 async function verifyGrant(token,digest,key){
@@ -154,7 +154,7 @@ async function restorePortable(file,pass){
  const envelope=JSON.parse(await file.text());if(envelope.format!=='v79-pos-cold-signed-recovery-v1')throw Error('Wrong recovery format');
  const k=await derive(pass,un64(envelope.salt));const p=JSON.parse(dec.decode(await unbox(k,envelope)));
  const me=await api('/v1/me');if(p.format!==envelope.format||p.tenantId!==me.tenantId||p.userId!==me.userId||!Array.isArray(p.rows)||p.rows.length>500)throw Error('Recovery identity mismatch');
- let accepted=0;
+ onlineMe=me;let accepted=0;
  for(const b of p.rows){
   const current=await api('/v1/me');if(current.tenantId!==p.tenantId||current.userId!==p.userId)throw Error('Workspace changed; retain original file');
   if(b.offline!==true||typeof b.coldSignature!=='string'||!Array.isArray(b.payments)||b.payments.length!==1||b.payments[0].method!=='CASH')throw Error('Invalid recovery receipt');
