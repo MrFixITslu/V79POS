@@ -18,6 +18,7 @@ import { recordCommission, reverseCommissionForRefund } from '../team/commission
 import { verifyCashierProof } from '../../lib/cashier-proof.js';
 import { offlineCashFingerprint, storedOfflineCashFingerprint } from './offlineCashReplay.js';
 import { verifyOfflineCatalogueProof } from '../../lib/offline-catalog-proof.js';
+import {verifyColdDeviceSignature} from '../../lib/cold-offline-grant.js';
 
 const saleSchema = z.object({
   locationId: z.string().min(1),
@@ -28,6 +29,7 @@ const saleSchema = z.object({
   offline: z.boolean().default(false),
   catalogRevision: z.coerce.number().int().positive().optional(),
   catalogueProof: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  coldSignature: z.string().max(100).optional(),
   occurredAt: z.coerce.date().optional(),
   customerId: z.string().optional(),
   salespersonUserId: z.string().optional(),
@@ -126,6 +128,7 @@ export async function salesRoutes(app: FastifyInstance) {
       if (body.occurredAt && body.occurredAt.getTime() > Date.now() + 5 * 60_000) throw conflict('Sale time cannot be in the future');
       let offlineRevision: { id: string; revision: number; createdAt: Date; expiresAt: Date } | null = null;
       let offlineLeaseId: string | null = null;
+      let coldCheckout=false;
       if (body.offline) {
         if (!tenant.offlineSalesEnabled) throw conflict('Offline sales are disabled for this tenant');
         const device = await tx.device.findFirst({ where: { id: body.deviceId, tenantId: tenant.id, locationId: body.locationId, active: true } });
@@ -140,6 +143,14 @@ export async function salesRoutes(app: FastifyInstance) {
         const lease = await tx.offlineRegisterLease.findUnique({ where: { tenantId_catalogRevision: { tenantId: tenant.id, catalogRevision: body.catalogRevision! } } });
         if (!lease || lease.deviceId !== device.id || lease.registerSessionId !== body.registerSessionId || lease.reconciledAt)
           throw conflict('Offline register obligation is missing, mismatched or already reconciled; retain cash receipt for review');
+        if(lease.coldPublicKey){
+          coldCheckout=true;
+          if(lease.issuedBy!==request.auth.userId||!lease.coldGrantDigest||!lease.coldExpiresAt||effectiveAt!>lease.coldExpiresAt||
+            !fingerprint||!verifyColdDeviceSignature(lease.coldPublicKey,body.coldSignature,'v79-pos-cold-receipt-v1',lease.coldGrantDigest,fingerprint))
+            throw conflict('Exact enrolled cashier and device-signed offline receipt required');
+          if(body.lines.length>100||body.lines.some(l=>!Number.isSafeInteger(Math.round(l.quantity*10000))||new Prisma.Decimal(l.quantity).decimalPlaces()>4))
+            throw conflict('Invalid cold checkout quantity');
+        }else if(body.coldSignature)throw conflict('No cold device grant for this allocation');
         offlineLeaseId=lease.id;
         if (effectiveAt! < offlineRevision.createdAt || effectiveAt! > offlineRevision.expiresAt) throw conflict('Offline sale occurred outside the catalogue snapshot validity window');
         await tx.device.update({ where: { id: device.id }, data: { lastSeenAt: new Date() } });
@@ -197,6 +208,7 @@ export async function salesRoutes(app: FastifyInstance) {
       const lotMap = new Map(lotRows.map(r => [r.id, r]));
       for (const input of body.lines) {
         const variant = byId.get(input.productVariantId)!;
+        if(coldCheckout&&!variant.trackStock)throw conflict('Cold checkout requires reserved tracked stock');
         if (body.offline && (variant.product.productType === 'SERIALIZED' ||
             variant.product.productType === 'LOT_TRACKED' || variant.requiresExpiry))
           throw conflict('Tracked serial and lot items require online checkout');

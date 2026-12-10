@@ -2,6 +2,8 @@ import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { prisma } from '../../lib/prisma.js';
 import { issueOfflineCatalogueProof, verifyOfflineCatalogueProof } from '../../lib/offline-catalog-proof.js';
+import {config} from '../../lib/config.js';
+import {issueColdGrant,coldGrantPublicKey,validColdDeviceKey,verifyColdDeviceSignature} from '../../lib/cold-offline-grant.js';
 import { writeAudit } from '../../lib/audit.js';
 import { serializable } from '../../lib/transactions.js';
 import { Prisma } from '@prisma/client';
@@ -18,7 +20,7 @@ export async function syncRoutes(app: FastifyInstance) {
       const existing = await tx.device.findUnique({ where: { tenantId_deviceKey: { tenantId, deviceKey: body.deviceKey } } });
       if (existing) {
         assertLocationAccess(request, existing.locationId);
-        if(!existing.active&&await tx.offlineRecoveryIncident.count({where:{tenantId,deviceId:existing.id,resolvedAt:{not:null}}}))throw conflict('Recovered lost device cannot be reactivated; enrol a new device');
+        if(!existing.active&&await tx.offlineRecoveryIncident.count({where:{tenantId,deviceId:existing.id}}))throw conflict('Recovered lost device cannot be reactivated; enrol a new device');
         const nextRegisterId = body.registerId ?? existing.registerId;
         if (existing.locationId !== body.locationId || existing.registerId !== nextRegisterId) {
           const unresolved = await tx.offlineRegisterLease.count({ where: { tenantId, deviceId: existing.id, reconciledAt: null } });
@@ -37,7 +39,9 @@ export async function syncRoutes(app: FastifyInstance) {
   app.post('/v1/sync/bootstrap', { preHandler: requirePermission('sales.create') }, async request => {
     const body = z.object({ deviceKey: z.string().min(8).max(120), allocations:z.array(z.object({
       productVariantId:z.string().min(1).max(200),quantity:z.number().positive().max(1000000).refine(n=>new Prisma.Decimal(n).decimalPlaces()<=4)
-    }).strict()).max(100).default([]) }).strict().parse(request.body);
+    }).strict()).max(100).default([]),coldPublicKey:z.string().max(200).optional() }).strict().parse(request.body);
+    if(body.coldPublicKey!==undefined&&(config.V79_POS_COLD_RESTART_ENABLED!=='1'||!validColdDeviceKey(body.coldPublicKey)))
+      throw conflict('Cold restart is unavailable or device key invalid');
     if(new Set(body.allocations.map(a=>a.productVariantId)).size!==body.allocations.length)throw conflict('Duplicate offline allocation');
     if(body.allocations.length&&!hasPermission(request.auth,'devices.manage'))throw conflict('Manager permission is required to allocate offline stock');
     // Read device, catalogue and revision in a single transaction. Concurrent
@@ -61,6 +65,12 @@ export async function syncRoutes(app: FastifyInstance) {
           if (existing) {
             if (existing.registerSessionId !== session.id)
               throw conflict('This device has an unreconciled earlier register session');
+            if(existing.coldPublicKey){
+              if(config.V79_POS_COLD_RESTART_ENABLED!=='1'||existing.coldPublicKey!==body.coldPublicKey||existing.issuedBy!==request.auth.userId||
+                !existing.coldGrant||!existing.coldGrantDigest||!existing.coldExpiresAt)throw conflict('Exact enrolled cashier and device key required');
+              return {coldGrant:existing.coldGrant,coldGrantDigest:existing.coldGrantDigest,serverPublicKey:coldGrantPublicKey(),existingAllocation:true};
+            }
+            if(body.coldPublicKey)throw conflict('Reconcile existing legacy allocation before cold enrolment');
             const revision = await tx.catalogRevision.findUniqueOrThrow({ where: { tenantId_revision: { tenantId: tenant.id, revision: existing.catalogRevision } }, include: { items: { include: { productVariant: { include: { product: true } } } } } });
             const remaining=await offlineStockRemaining(tx,{id:existing.id,tenantId:tenant.id,locationId:device.locationId,deviceId:device.id,userId:request.auth.userId});
             return { device: { id: device.id, locationId: device.locationId, registerId: register.id },
@@ -70,7 +80,7 @@ export async function syncRoutes(app: FastifyInstance) {
               products: revision.items.filter(i => i.active).map(i => ({ productVariantId: i.productVariantId, sku: i.sku, barcode: i.productVariant.barcode, name: i.name, sellPrice: i.sellPrice, taxRate: i.taxRate, trackStock: i.productVariant.trackStock, productType: i.productVariant.product.productType, requiresExpiry: i.productVariant.requiresExpiry })) };
           }
           const latest = await tx.catalogRevision.findFirst({ where: { tenantId: tenant.id }, orderBy: { revision: 'desc' } });
-          const expiresAt = new Date(Date.now() + tenant.offlineMaxSnapshotHours * 3600_000);
+          const expiresAt = new Date(Date.now() + (body.coldPublicKey?Math.min(4,tenant.offlineMaxSnapshotHours):tenant.offlineMaxSnapshotHours) * 3600_000);
           const variants = await tx.productVariant.findMany({ where: { tenantId: tenant.id, active: true, product: { active: true } }, include: { product: { select: { name: true, productType: true } } } });
           const revision = await tx.catalogRevision.create({ data: { tenantId: tenant.id, revision: (latest?.revision ?? 0) + 1, expiresAt } });
           if (variants.length) await tx.catalogSnapshotItem.createMany({ data: variants.map(v => ({ catalogRevisionId: revision.id, productVariantId: v.id, sku: v.sku, name: `${v.product.name} — ${v.name}`, sellPrice: v.sellPrice, taxRate: v.taxRate, active: true })) });
@@ -80,8 +90,20 @@ export async function syncRoutes(app: FastifyInstance) {
           const scope={id:lease.id,tenantId:tenant.id,locationId:device.locationId,deviceId:device.id,userId:request.auth.userId};
           await reserveOfflineStock(tx,scope,body.allocations);
           const remaining=await offlineStockRemaining(tx,scope);
+          let cold:{token:string;digest:string;serverPublicKey:string}|null=null;
+          if(body.coldPublicKey){
+            if(!remaining.length)throw conflict('Cold checkout requires physically allocated tracked stock');
+            const allocated=new Set(remaining.map(x=>x.productVariantId));
+            const payload={version:1,tenantId:tenant.id,userId:request.auth.userId,locationId:device.locationId,deviceId:device.id,registerId:register.id,
+              registerSessionId:session.id,revision:revision.revision,issuedAt:revision.createdAt.toISOString(),expiresAt:expiresAt.toISOString(),
+              currency:tenant.currency,devicePublicKey:body.coldPublicKey,catalogueProof:issueOfflineCatalogueProof({tenantId:tenant.id,deviceId:device.id,locationId:device.locationId,registerId:register.id,revision:revision.revision}),
+              allocations:remaining,products:variants.filter(v=>allocated.has(v.id)).map(v=>({id:v.id,name:v.product.name+" — "+v.name,sku:v.sku,price:v.sellPrice.toString(),tax:v.taxRate.toString()}))};
+            cold=issueColdGrant(payload);
+            await tx.offlineRegisterLease.update({where:{id:lease.id},data:{coldPublicKey:body.coldPublicKey,coldGrant:cold.token,coldGrantDigest:cold.digest,coldExpiresAt:expiresAt}});
+          }
           await writeAudit(tx, { tenantId: tenant.id, actorUserId: request.auth.userId, action: 'offline.register_issued', resourceType: 'RegisterSession', resourceId: session.id, deviceId: device.id, after: { catalogRevision: revision.revision } });
           await tx.device.update({ where: { id: device.id }, data: { lastSeenAt: new Date() } });
+          if(cold)return {coldGrant:cold.token,coldGrantDigest:cold.digest,serverPublicKey:cold.serverPublicKey,existingAllocation:false};
           return { device: { id: device.id, locationId: device.locationId, registerId: register.id },
             registerSessionId: session.id, revision: revision.revision, expiresAt,
             remainingAllocations:remaining, existingAllocation:false,
@@ -100,7 +122,7 @@ export async function syncRoutes(app: FastifyInstance) {
 
   app.post('/v1/sync/reconcile-register', { preHandler: requirePermission('sales.create') }, async request => {
     const body = z.object({ deviceKey: z.string().min(8).max(120), catalogRevision: z.number().int().positive(),
-      registerSessionId: z.string().min(1), catalogueProof: z.string().regex(/^[a-f0-9]{64}$/), queueFrozenAndEmpty: z.literal(true) }).parse(request.body);
+      registerSessionId: z.string().min(1), catalogueProof: z.string().regex(/^[a-f0-9]{64}$/), queueFrozenAndEmpty: z.literal(true),coldSignature:z.string().max(100).optional() }).strict().parse(request.body);
     return serializable(async tx => {
       const tenantId = request.auth.tenantId;
       const device = await tx.device.findUnique({ where: { tenantId_deviceKey: { tenantId, deviceKey: body.deviceKey } } });
@@ -111,7 +133,11 @@ export async function syncRoutes(app: FastifyInstance) {
           lease.registerSession.tenantId !== tenantId || lease.registerSession.registerId !== device.registerId ||
           !verifyOfflineCatalogueProof(body.catalogueProof, { tenantId, deviceId: device.id, locationId: device.locationId, registerId: device.registerId, revision: body.catalogRevision }))
         throw conflict('Offline register obligation does not match this device and session');
+      if(lease.coldPublicKey&&(!lease.coldGrantDigest||lease.issuedBy!==request.auth.userId||
+        !verifyColdDeviceSignature(lease.coldPublicKey,body.coldSignature,'v79-pos-cold-close-v1',lease.coldGrantDigest,lease.registerSessionId)))
+        throw conflict('Exact enrolled cashier and frozen device signature required');
       if (!lease.reconciledAt) {
+        if(!device.active)throw conflict('Lost device requires independent recovery');
         if (lease.registerSession.status !== 'OPEN') throw conflict('Closed register requires manual cash reconciliation');
         await releaseOfflineStock(tx,{id:lease.id,tenantId,locationId:device.locationId,deviceId:device.id,userId:request.auth.userId});
         await tx.offlineRegisterLease.update({ where: { id: lease.id }, data: { reconciledAt: new Date(), reconciledBy: request.auth.userId } });

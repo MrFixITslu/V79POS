@@ -25,7 +25,7 @@ export function recoveryApprovalMac(a:Omit<Approval,'signature'>,secret:string){
 }
 function requireRecovery(){if(config.V79_POS_LOST_DEVICE_RECOVERY_ENABLED!=='1')throw forbidden('Lost-device recovery pilot disabled');}
 async function exactLease(tx:Prisma.TransactionClient,request:FastifyRequest,id:string){
- const lease=await tx.offlineRegisterLease.findFirst({where:{id,tenantId:request.auth.tenantId},include:{device:true,registerSession:true}});
+ const lease=await tx.offlineRegisterLease.findFirst({where:{id,tenantId:request.auth.tenantId},include:{device:true,registerSession:true,revision:true}});
  if(!lease||lease.device.tenantId!==lease.tenantId||lease.registerSession.tenantId!==lease.tenantId||
    lease.device.locationId!==lease.registerSession.locationId||lease.device.registerId!==lease.registerSession.registerId)throw notFound('Exact device obligation unavailable');
  assertLocationAccess(request,lease.device.locationId);
@@ -65,6 +65,7 @@ export async function lostDeviceRecoveryRoutes(app:FastifyInstance){
    if(prior)return prior;
    const incident=await tx.offlineRecoveryIncident.create({data:{tenantId:lease.tenantId,leaseId:lease.id,deviceId:lease.deviceId,
     registerSessionId:lease.registerSessionId,proposedBy:request.auth.userId,evidence,fingerprint}});
+   await tx.device.update({where:{id:lease.deviceId},data:{active:false}});
    await writeAudit(tx,{tenantId:lease.tenantId,actorUserId:request.auth.userId,action:'offline.recovery_proposed',resourceType:'OfflineRecoveryIncident',resourceId:incident.id,deviceId:lease.deviceId,after:{fingerprint}});
    return incident;
   });
@@ -81,7 +82,7 @@ export async function lostDeviceRecoveryRoutes(app:FastifyInstance){
    const lease=await exactLease(tx,request,incident.leaseId);
    if(incident.resolvedAt){if(incident.founderApprovalId!==a.approvalId)throw conflict('Incident already resolved');return incident.result;}
    if(a.issuedAt>Date.now()+5000||a.expiresAt<=Date.now()||incident.proposedBy===a.approverScopedUserId||
-    lease.issuedBy===a.approverScopedUserId||request.auth.userId!==incident.proposedBy||lease.reconciledAt||lease.registerSession.status!=='OPEN')
+    lease.issuedBy===a.approverScopedUserId||request.auth.userId!==incident.proposedBy||lease.reconciledAt||lease.device.active||lease.registerSession.status!=='OPEN'||lease.revision.expiresAt.getTime()>Date.now())
     throw conflict('Current independent manager and founder approval required');
    const evidence=incident.evidence as unknown as {position:Awaited<ReturnType<typeof position>>;recovered:{productVariantId:string;quantity:number}[];cashCount:number};
    const current=await position(tx,lease);

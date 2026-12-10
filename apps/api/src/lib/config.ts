@@ -18,6 +18,7 @@ const schema = z.object({
   V79_ENTITLEMENT_RECHECK_ENABLED: z.enum(['0', '1']).default('0'),
   V79_POS_SESSION_BINDING_ENABLED: z.enum(['0', '1']).default('0'),
   V79_POS_LOST_DEVICE_RECOVERY_ENABLED: z.enum(['0','1']).default('0'),
+  V79_POS_COLD_RESTART_ENABLED: z.enum(['0','1']).default('0'),
   CORS_ORIGINS: z.string().default(''),
   REPLENISHMENT_INTERVAL_MINUTES: z.coerce.number().int().min(5).default(60),
   LOG_LEVEL: z.string().default('info'),
@@ -43,5 +44,6 @@ if (parsed.V79_POS_SESSION_BINDING_ENABLED === '1' && (parsed.AUTH_MODE !== 'hub
  throw new Error('POS Hub session binding requires Hub auth and signed entitlement validation');
 }
 if(parsed.V79_POS_LOST_DEVICE_RECOVERY_ENABLED==='1'&&(parsed.V79_POS_SESSION_BINDING_ENABLED!=='1'||(parsed.V79_POS_PLATFORM_SHARED_SECRET||parsed.V79_PLATFORM_SHARED_SECRET).length<32))throw Error('Lost-device recovery requires bound Hub identity and service signing');
+if(parsed.V79_POS_COLD_RESTART_ENABLED==='1'&&(parsed.V79_POS_SESSION_BINDING_ENABLED!=='1'||looksLikePlaceholder(parsed.ENCRYPTION_KEY)))throw Error('Cold restart requires bound Hub identity and non-placeholder encryption key');
 export const config = parsed;
 export const corsOrigins = config.CORS_ORIGINS.split(',').map(v => v.trim()).filter(Boolean);

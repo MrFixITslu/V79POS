@@ -1854,6 +1854,10 @@ model OfflineRegisterLease {
   createdAt         DateTime @default(now())
   reconciledAt      DateTime?
   reconciledBy      String?
+  coldPublicKey String?
+  coldGrant String?
+  coldGrantDigest String?
+  coldExpiresAt DateTime?
 
   registerSession RegisterSession @relation(fields: [registerSessionId], references: [id], onDelete: Restrict)
   device Device @relation(fields: [deviceId], references: [id], onDelete: Restrict)
