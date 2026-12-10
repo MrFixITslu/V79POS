@@ -82,6 +82,9 @@ function clearWorkspaceData() {
   state.data = {}; state.loadErrors = {}; state.cart = []; state.reference = key();
   state.recordHint=null;state.recordSales=[];state.page="overview";state.search="";
   state.lastRegisterClose = null; state.selectedRegister = ""; state.offlineDevice = null;
+  state.selectedSale="";state.selectedReturnLine="";state.selectedCommerceOrder="";state.selectedStockCount="";
+  state.selectedStockCountLine="";state.selectedTransfer="";state.selectedOrder="";state.transferSerials=[];state.transferLots=[];
+  state.reportPeriod="week";state.reportLocation="";state.reportMetric="netSales";state.reportError="";state.reportTrends=null;
   state.pendingOffline = []; state.offlineStorageAvailable = false; state.busy=false;
   document.querySelector("#dialog")?.remove();
 }
@@ -260,6 +263,7 @@ async function api(path, options = {}) {
     headers: {
       ...(state.token ? { Authorization: `Bearer ${state.token}` } : {}),
       ...(state.tenant ? { "x-v79-tenant-id": state.tenant } : {}),
+      ...(state.me?.userId ? { "x-v79-expected-user": state.me.userId } : {}),
       ...(options.body ? { "Content-Type": "application/json" } : {}),
       ...(options.headers || {}),
     },
@@ -274,6 +278,7 @@ async function api(path, options = {}) {
   if (generation !== workspaceGeneration) throw Error("Workspace changed. Request discarded.");
   if (!response.ok) {
     if (response.status === 401) {
+      rememberRecordHint(null);
       clearWorkspaceData();
       renderUnauthenticated();
     }
@@ -1588,6 +1593,7 @@ function openModal(name) {
     );
 }
 async function connect(token, tenant) {
+  rememberRecordHint(null);
   clearWorkspaceData();
   const generation=workspaceGeneration;
   state.token = token.trim();
@@ -1639,33 +1645,45 @@ window.addEventListener("message", (event) => {
 if (window.opener)
   window.opener.postMessage({ type: "v79-pos-ready" }, hubOrigin);
 const params = new URLSearchParams(location.hash.replace(/^#/, ""));
-async function connectCookie(recordId) {
+function rememberRecordHint(hint){
+  const prior=history.state&&typeof history.state==="object"?history.state:{};
+  const next={...prior};
+  delete next.v79PosRecordHint;
+  if(hint&&state.me?.userId&&state.tenant&&!state.demo)
+    next.v79PosRecordHint={tenantId:state.tenant,userId:state.me.userId,type:hint.type,id:hint.id};
+  history.replaceState(next,"",location.pathname+location.search);
+}
+async function connectCookie(recordId,restoreHint=false) {
   clearWorkspaceData();
   const generation=workspaceGeneration;
   const me=await api('/v1/me');
   if(generation!==workspaceGeneration)return;
   state.me=me;
   state.tenant = state.me.tenantId;
-  if(typeof recordId==="string"&&/^(product|sale):[A-Za-z0-9_-]{1,128}$/.test(recordId)){
-    const [type,id]=recordId.split(":");
+  const saved=restoreHint?history.state?.v79PosRecordHint:null;
+  const candidate=typeof recordId==="string"?recordId:
+    saved&&saved.tenantId===me.tenantId&&saved.userId===me.userId?String(saved.type)+":"+String(saved.id):"";
+  if(/^(product|sale):[A-Za-z0-9_-]{1,128}$/.test(candidate)){
+    const [type,id]=candidate.split(":");
     if(can(type==="product"?"catalogue.read":"sales.read")){
       state.recordHint={type,id};state.page=type==="product"?"products":"sales";
     }
   }
+  rememberRecordHint(state.recordHint);
   await load();
   if(generation===workspaceGeneration)render();
 }
 if (params.has('ticket')) {
   const ticket = params.get('ticket');
   markHubLaunch();
-  history.replaceState(history.state, "", location.pathname + location.search);
+  rememberRecordHint(null);
   renderConnecting("Verifying your secure Hub launch…");
   fetch('/auth/launch', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ticket }), cache: 'no-store' })
     .then(async response => { if (!response.ok) throw Error((await response.json().catch(() => ({}))).error || 'Hub launch failed'); const result=await response.json();return connectCookie(result.recordId); })
     .catch(() => { renderHubReconnect(); toast("Open POS from your Hub workspace again.", true); });
 } else {
   renderConnecting("Checking your Hub workspace session…");
-  connectCookie().catch(() => renderUnauthenticated());
+  connectCookie(undefined,true).catch(() => {rememberRecordHint(null);renderUnauthenticated();});
 }
 document.addEventListener("submit", async (event) => {
   event.preventDefault();
@@ -2181,7 +2199,7 @@ root.addEventListener("click", async (event) => {
   if (target.dataset.page) {
     if (!Object.hasOwn(pagePermissions, target.dataset.page) || !can(pagePermissions[target.dataset.page])) return;
     state.page = target.dataset.page;
-    state.recordHint=null;state.recordSales=[];
+    state.recordHint=null;state.recordSales=[];rememberRecordHint(null);
     state.search = "";
     render();
     if (state.page === "reports" && !state.demo) await loadTrends();
@@ -2345,6 +2363,7 @@ root.addEventListener("click", async (event) => {
       break;
     }
     case "demo":
+      rememberRecordHint(null);
       clearWorkspaceData();
       state.demo = true;
       state.me = { roleKey: "OWNER", permissions: ["*"] };
@@ -2353,6 +2372,7 @@ root.addEventListener("click", async (event) => {
       break;
     case "signout": {
       const live=!state.demo;
+      rememberRecordHint(null);
       clearWorkspaceData();
       renderUnauthenticated();
       if(live) await fetch('/auth/logout',{method:'POST',cache:'no-store'}).catch(()=>{});

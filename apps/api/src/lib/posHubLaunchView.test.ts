@@ -9,13 +9,13 @@ const end = source.indexOf('document.addEventListener("submit"', start);
 const bootstrap = source.slice(start, end);
 if (!helpers.includes("markHubLaunch") || !bootstrap.includes("connectCookie")) throw Error("POS auth bootstrap missing");
 
-type Setup = { hash?: string; marked?: boolean; hasSession?: boolean; exchangeOk?: boolean; opener?: boolean };
+type Setup = { hash?: string; marked?: boolean; hasSession?: boolean; exchangeOk?: boolean; opener?: boolean; recordId?: string; savedHint?: unknown; userId?: string };
 function startPos(config: Setup = {}) {
   const calls: string[] = [];
   const root = { innerHTML: "" };
   const store = new Map<string, string>(config.marked ? [["v79-pos-hub-launched", "1"]] : []);
   const history = {
-    state: null as any,
+    state: config.savedHint ? {v79PosRecordHint:config.savedHint} : null as any,
     url: "/",
     replaceState(state: any, _unused: string, url?: string) {
       this.state = state;
@@ -23,12 +23,15 @@ function startPos(config: Setup = {}) {
     },
   };
   const location = { hash: config.hash ?? "", pathname: "/", search: "" };
-  const state = { token: "", demo: false, me: null, tenant: "" };
+  const state = { token: "", demo: false, me: null, tenant: "",recordHint:null,page:"overview" };
   const opener = config.opener ? { postMessage() {} } : null;
   const handlers: Record<string, (event: any) => void> = {};
   let activeSession = config.hasSession ?? false;
   const context = {
-    root, state, location, history, URLSearchParams, sessionStorage: {
+    root, state, location, history, URLSearchParams, workspaceGeneration:0,
+    clearWorkspaceData(){state.recordHint=null;state.page="overview";state.me=null;state.tenant="";},
+    can(permission:string){return ["catalogue.read","sales.read"].includes(permission);},
+    sessionStorage: {
       setItem(key: string, value: string) { store.set(key, value); },
       getItem(key: string) { return store.get(key) ?? null; },
     },
@@ -44,16 +47,16 @@ function startPos(config: Setup = {}) {
     async api(path: string) {
       if (path !== "/v1/me") throw Error("Unexpected API path");
       if (!activeSession) throw Error("Session expired");
-      return { tenantId: "isolated-tenant", roleKey: "MANAGER" };
+      return { tenantId: "isolated-tenant", userId:config.userId||"cashier-a",roleKey: "MANAGER" };
     },
     async fetch() {
       if (config.exchangeOk === false) return { ok: false, async json() { return { error: "Invalid token" }; } };
       activeSession = true;
-      return { ok: true };
+      return { ok: true, async json(){return {recordId:config.recordId};} };
     },
   };
   runInNewContext(helpers + "\n" + bootstrap, context);
-  return { calls, root, history, store, opener, handlers };
+  return { calls, root, history, store, opener, handlers,state };
 }
 const settle = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 
@@ -105,4 +108,16 @@ describe("POS Hub launch versus direct visitor", () => {
     expect(pos.root.innerHTML).toContain("Reconnect through V79 Hub");
     expect(pos.calls).not.toContain("login");
   });
+});
+
+it("restores record hint only under exact verified cashier and workspace",async()=>{
+  const hint={tenantId:"isolated-tenant",userId:"cashier-a",type:"sale",id:"sale-123"};
+  const pos=startPos({hasSession:true,marked:true,savedHint:hint});
+  await settle();expect(pos.state.page).toBe("sales");expect(pos.state.recordHint).toEqual({type:"sale",id:"sale-123"});
+  const other=startPos({hasSession:true,marked:true,savedHint:hint,userId:"cashier-b"});
+  await settle();expect(other.state.page).toBe("overview");expect(other.history.state.v79PosRecordHint).toBeUndefined();
+});
+it("new launch replaces rather than reuses prior record hint",async()=>{
+  const pos=startPos({hash:"#ticket=synthetic-ticket",recordId:"product:variant-1",savedHint:{tenantId:"isolated-tenant",userId:"cashier-a",type:"sale",id:"old"}});
+  await settle();expect(pos.state.recordHint).toEqual({type:"product",id:"variant-1"});expect(pos.history.state.v79PosRecordHint.id).toBe("variant-1");
 });
