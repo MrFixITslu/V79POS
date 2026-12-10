@@ -187,7 +187,7 @@ export async function salesRoutes(app: FastifyInstance) {
 
       const [customerPrices, promotions] = await Promise.all([
         body.offline ? Promise.resolve(new Map<string, number>()) : resolveUnitPrices(tx, { tenantId: tenant.id, customerId: body.customerId, variantIds, effectiveAt: effectiveAt ?? undefined }),
-        resolvePromotions(tx, { tenantId: tenant.id, variantIds, promotionCode: body.promotionCode, effectiveAt: effectiveAt ?? undefined })
+        body.offline ? Promise.resolve([] as Awaited<ReturnType<typeof resolvePromotions>>) : resolvePromotions(tx, { tenantId: tenant.id, variantIds, promotionCode: body.promotionCode, effectiveAt: effectiveAt ?? undefined })
       ]);
       if (body.promotionCode && promotions.length === 0) throw conflict('Promotion code is invalid or inactive');
       const promotionTotals = new Map<string, number>();

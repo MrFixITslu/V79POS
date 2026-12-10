@@ -27,14 +27,14 @@ export async function syncRoutes(app: FastifyInstance) {
     const latest = await prisma.catalogRevision.findFirst({ where: { tenantId: tenant.id }, orderBy: { revision: 'desc' } });
     const nextRevision = (latest?.revision ?? 0) + 1;
     const expiresAt = new Date(Date.now() + tenant.offlineMaxSnapshotHours * 3600_000);
-    const variants = await prisma.productVariant.findMany({ where: { tenantId: tenant.id, active: true, product: { active: true } }, include: { product: { select: { name: true } } } });
+    const variants = await prisma.productVariant.findMany({ where: { tenantId: tenant.id, active: true, product: { active: true } }, include: { product: { select: { name: true, productType: true } } } });
     const revision = await prisma.$transaction(async tx => {
       const rev = await tx.catalogRevision.create({ data: { tenantId: tenant.id, revision: nextRevision, expiresAt } });
       if (variants.length) await tx.catalogSnapshotItem.createMany({ data: variants.map(v => ({ catalogRevisionId: rev.id, productVariantId: v.id, sku: v.sku, name: `${v.product.name} — ${v.name}`, sellPrice: v.sellPrice, taxRate: v.taxRate, active: true })) });
       await tx.device.update({ where: { id: device.id }, data: { lastSeenAt: new Date() } });
       return rev;
     });
-    return { device: { id: device.id, locationId: device.locationId, registerId: device.registerId }, revision: revision.revision, expiresAt, products: variants.map(v => ({ productVariantId: v.id, sku: v.sku, barcode: v.barcode, name: `${v.product.name} — ${v.name}`, sellPrice: v.sellPrice, taxRate: v.taxRate, trackStock: v.trackStock })) };
+    return { device: { id: device.id, locationId: device.locationId, registerId: device.registerId }, revision: revision.revision, expiresAt, products: variants.map(v => ({ productVariantId: v.id, sku: v.sku, barcode: v.barcode, name: `${v.product.name} — ${v.name}`, sellPrice: v.sellPrice, taxRate: v.taxRate, trackStock: v.trackStock, productType: v.product.productType, requiresExpiry: v.requiresExpiry })) };
   });
 
   app.get('/v1/inventory/exceptions', { preHandler: requirePermission('inventory.read') }, async request => ({
