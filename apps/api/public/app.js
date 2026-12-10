@@ -1677,11 +1677,14 @@ document.addEventListener("submit", async (event) => {
     if(state.busy)return;
     const allocations=[...new FormData(form).entries()].filter(([name,value])=>name.startsWith("allocation:")&&Number(value)>0)
       .map(([name,value])=>({productVariantId:name.slice(11),quantity:Number(value)}));
-    try {await prepareOfflineCash(allocations);document.querySelector("#dialog")?.remove();}
-    catch(error){toast(error.message,true);}
+    const current=verifiedScope();
+    try {await prepareOfflineCash(allocations);if(current())document.querySelector("#dialog")?.remove();}
+    catch(error){if(current())toast(error.message,true);}
     return;
   }
   if (state.busy) return;
+  const formGeneration=workspaceGeneration;
+  const formCurrent=()=>formGeneration===workspaceGeneration;
   state.busy = true;
   const button = form.querySelector("[type=submit]");
   if (button) button.disabled = true;
@@ -1709,6 +1712,10 @@ document.addEventListener("submit", async (event) => {
           if(!current())return;
           const pending=await pendingSales(tenant,user);
           if(!current())return;
+          const registerId=state.selectedRegister;
+          const device=registerId?await getDevice(tenant,registerId):null;
+          if(!current())return;
+          if(state.selectedRegister===registerId)state.offlineDevice=device;
           state.pendingOffline=pending;
           toast(`${result.added} restored; ${result.existing} existing references retained. Sync to verify with server.`);
         }
@@ -1716,6 +1723,7 @@ document.addEventListener("submit", async (event) => {
       }
       case "offline-form":
         await saveOfflineCash(Number(v.get("paid")));
+        if(!formCurrent())return;
         document.querySelector("#dialog")?.close();
         document.querySelector("#dialog")?.remove();
         render();
@@ -2109,16 +2117,20 @@ document.addEventListener("submit", async (event) => {
       default:
         return;
     }
+    if(!formCurrent())return;
     document.querySelector("#dialog")?.close();
     document.querySelector("#dialog")?.remove();
     await load();
+    if(!formCurrent())return;
     render();
     if (form.id !== "checkout-form") toast(form.id === "close-form" ? "Register closed" : "Saved successfully");
   } catch (err) {
-    toast(err.message, true);
+    if(formCurrent())toast(err.message, true);
   } finally {
-    state.busy = false;
-    if (button) button.disabled = false;
+    if(formCurrent()){
+      state.busy = false;
+      if (button) button.disabled = false;
+    }
   }
 });
 root.addEventListener("input", (event) => {

@@ -255,14 +255,20 @@ export async function importCashRecovery(tenantId,userId,passphrase,fileText,sti
     if(!stillAuthorized()) throw Error('Workspace changed. Reopen recovery.');
     return await new Promise((resolve,reject)=>{
       const tx=db.transaction(['sales','devices'],'readwrite'),store=tx.objectStore('sales'),devices=tx.objectStore('devices');
+      let added=0,existing=0,failure;
+      const authorized=()=>{
+        if(stillAuthorized())return true;
+        failure=Error('Workspace changed. No rows imported.');
+        tx.abort();return false;
+      };
       for(const registerId of new Set(data.rows.map(row=>row.body.registerId))) {
         const req=devices.get(deviceKey(tenantId,registerId));
-        req.onsuccess=()=>{if(req.result)devices.put({...req.result,frozen:true});};
+        req.onsuccess=()=>{if(authorized()&&req.result)devices.put({...req.result,frozen:true});};
       }
-      let added=0,existing=0,failure;
       for(const row of data.rows) {
         const req=store.get(row.clientReference);
         req.onsuccess=()=>{
+          if(!authorized())return;
           if(req.result) {
             // Never count a different receipt as a successful restore.
             if(!sameQueuedSale(req.result,row)){
