@@ -151,6 +151,13 @@ export async function salesRoutes(app: FastifyInstance) {
           if(body.lines.length>100||body.lines.some(l=>!Number.isSafeInteger(Math.round(l.quantity*10000))||new Prisma.Decimal(l.quantity).decimalPlaces()>4))
             throw conflict('Invalid cold checkout quantity');
         }else if(body.coldSignature)throw conflict('No cold device grant for this allocation');
+        // New offline sales must fit the stored decimal precision. Accepted
+        // exact historical receipts still return through the replay path above.
+        if(body.lines.some(l=>new Prisma.Decimal(l.quantity).decimalPlaces()>4||
+             !Number.isSafeInteger(Math.round(l.quantity*10000)))||
+           body.payments.some(p=>new Prisma.Decimal(p.amount).decimalPlaces()>2||
+             !Number.isSafeInteger(Math.round(p.amount*100))))
+          throw conflict('Offline quantities or cash precision cannot be posted; retain the receipt for review');
         offlineLeaseId=lease.id;
         if (effectiveAt! < offlineRevision.createdAt || effectiveAt! > offlineRevision.expiresAt) throw conflict('Offline sale occurred outside the catalogue snapshot validity window');
         await tx.device.update({ where: { id: device.id }, data: { lastSeenAt: new Date() } });

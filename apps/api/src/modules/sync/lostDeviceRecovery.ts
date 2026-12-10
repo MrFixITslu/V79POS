@@ -14,7 +14,7 @@ import {postInventoryMovement} from '../inventory/service.js';
 const quantity=z.number().min(0).max(1000000).refine(n=>new Prisma.Decimal(n).decimalPlaces()<=4);
 const evidenceText=z.string().trim().min(8).max(1000);
 const proposalSchema=z.object({leaseId:z.string().min(1).max(180),incidentReference:evidenceText,
- cashCount:quantity,cashEvidence:evidenceText,stockEvidence:evidenceText,postedSalesEvidence:evidenceText,
+ cashCount:quantity.refine(n=>new Prisma.Decimal(n).decimalPlaces()<=2),cashEvidence:evidenceText,stockEvidence:evidenceText,postedSalesEvidence:evidenceText,
  recovered:z.array(z.object({productVariantId:z.string().min(1).max(180),quantity}).strict()).max(100)}).strict();
 const approvalSchema=z.object({approvalId:z.string().uuid(),tenantId:z.string(),incidentId:z.string(),fingerprint:z.string().regex(/^[a-f0-9]{64}$/),
  approverScopedUserId:z.string(),issuedAt:z.number().int(),expiresAt:z.number().int(),signature:z.string().regex(/^[a-f0-9]{64}$/)}).strict();

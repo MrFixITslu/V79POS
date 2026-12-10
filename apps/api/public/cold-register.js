@@ -108,7 +108,8 @@ function canCapture(){
 async function capture(lines,paid,estimated){
  if(!canCapture())throw Error('Grant expired, frozen, clock moved backwards or queue full. Reconnect.');
  const g=data.grant,remaining={...data.remaining},occurredAt=new Date().toISOString();
- if(!lines.length||!Number.isFinite(paid)||paid<=0||money(paid)!==paid||paid<estimated)throw Error('Verify exact cash amount and total.');
+ if(!lines.length||!Number.isFinite(paid)||paid<=0||money(paid)!==paid||!Number.isSafeInteger(Math.round(paid*100))||
+   !Number.isFinite(estimated)||estimated<0||!Number.isSafeInteger(Math.round(estimated*100))||paid<estimated)throw Error('Verify exact cash amount and total.');
  for(const l of lines){const u=units(l.quantity);if(!u||u>(remaining[l.productVariantId]||0))throw Error('Insufficient reserved stock');remaining[l.productVariantId]-=u;}
  const body={locationId:g.locationId,registerId:g.registerId,registerSessionId:g.registerSessionId,deviceId:g.deviceId,clientReference:crypto.randomUUID(),
   offline:true,catalogRevision:g.revision,catalogueProof:g.catalogueProof,occurredAt,lines,payments:[{method:'CASH',amount:paid}]};
@@ -182,10 +183,30 @@ function render(){
  }
  const total=el('p','Total: '+g.currency+' 0.00');view.append(total);
  const paid=input(view,'Cash received','number');paid.min='0';paid.step='0.01';
- const calculate=()=>{const lines=fields.map(({p,i})=>({productVariantId:p.id,quantity:Number(i.value),discount:0})).filter(l=>l.quantity>0);
-  const value=money(lines.reduce((sum,l)=>{const p=g.products.find(p=>p.id===l.productVariantId);const net=Number(p.price)*l.quantity;return sum+money(net+net*Number(p.tax));},0));total.textContent='Total: '+g.currency+' '+value.toFixed(2);return {lines,value};};
- fields.forEach(f=>f.i.addEventListener('input',calculate));
- button(view,'Record received cash',async()=>{const {lines,value}=calculate();if(!window.confirm('Confirm physical cash received and stock handed over for '+g.currency+' '+value.toFixed(2)+'?'))return;await capture(lines,Number(paid.value),value);});
+ const calculate=()=>{
+  const lines=fields.map(({p,i})=>{
+   if(i.validity.badInput)throw Error('Invalid stock quantity');
+   const quantity=Number(i.value),n=units(quantity);
+   if(n>(data.remaining[p.id]||0))throw Error('Insufficient reserved stock');
+   return {productVariantId:p.id,quantity,discount:0};
+  }).filter(l=>l.quantity>0);
+  const value=money(lines.reduce((sum,l)=>{
+   const p=g.products.find(p=>p.id===l.productVariantId),price=Number(p.price),tax=Number(p.tax);
+   if(!Number.isFinite(price)||price<0||!Number.isFinite(tax))throw Error('Invalid catalogue price');
+   const net=price*l.quantity;return sum+money(net+net*Math.max(0,tax));
+  },0));
+  if(!Number.isFinite(value)||!Number.isSafeInteger(Math.round(value*100)))throw Error('Invalid cash total');
+  total.textContent='Total: '+g.currency+' '+value.toFixed(2);return {lines,value};
+ };
+ fields.forEach(f=>f.i.addEventListener('input',()=>{try{calculate();}catch(e){total.textContent=e.message;}}));
+ button(view,'Record received cash',async()=>{
+  if(!canCapture())throw Error('Grant unavailable. Do not accept cash.');
+  const {lines,value}=calculate(),amount=Number(paid.value);
+  if(!lines.length||paid.validity.badInput||!Number.isFinite(amount)||amount<=0||money(amount)!==amount||
+    !Number.isSafeInteger(Math.round(amount*100))||amount<value)throw Error('Enter valid reserved quantities and cash received before confirmation.');
+  if(!window.confirm('Confirm physical cash received and stock handed over for '+g.currency+' '+value.toFixed(2)+'?'))return;
+  await capture(lines,amount,value);
+ });
 }
 async function showLocked(){
  controls.replaceChildren();view.replaceChildren();const stored=await read();

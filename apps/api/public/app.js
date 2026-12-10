@@ -711,7 +711,10 @@ function offlineEstimate() {
     if (!product) throw Error("A cart item is missing from the offline catalogue.");
     if (product.productType === "SERIALIZED" || product.productType === "LOT_TRACKED" || product.requiresExpiry)
       throw Error("Tracked serial and lot items require online checkout.");
-    if(product.trackStock && (!Number.isFinite(item.quantity) || Math.round(item.quantity*10000)>(state.offlineDevice.remainingStockUnits?.[item.id]||0)))
+    const units=Math.round(item.quantity*10000);
+    if(!Number.isSafeInteger(units)||units<=0||Math.abs(item.quantity-units/10000)>1e-8)
+      throw Error("Offline quantity must be positive with no more than four decimal places.");
+    if(product.trackStock && units>(state.offlineDevice.remainingStockUnits?.[item.id]||0))
       throw Error("Not enough stock allocated to this offline device. Do not accept additional cash.");
     const taxable = Number(product.sellPrice) * item.quantity;
     const tax = taxable * Math.max(0, Number(product.taxRate));
@@ -729,8 +732,9 @@ async function saveOfflineCash(paid) {
   if (device?.device?.locationId !== register.locationId || device?.device?.registerId !== register.id)
     throw Error("Offline device is not assigned to this register.");
   const estimate = offlineEstimate();
-  if (!estimate.lines.length || !Number.isFinite(paid) || paid < estimate.total)
-    throw Error("Cash received must cover the offline catalogue total.");
+  if (!estimate.lines.length || !Number.isFinite(paid) || paid<=0 || round(paid)!==paid ||
+      !Number.isSafeInteger(Math.round(paid*100)) || paid < estimate.total)
+    throw Error("Enter a positive cash amount to two decimal places covering the offline total.");
   const occurredAt = new Date().toISOString();
   const body = {
     locationId: register.locationId, registerId: register.id,
@@ -2417,7 +2421,19 @@ root.addEventListener("click", async (event) => {
       state.reference = key();
       render();
       break;
-    case "offline-checkout":
+    case "offline-checkout": {
+      const sameWorkspace=verifiedScope(), registerId=state.selectedRegister, reference=state.reference;
+      try{
+        const device=await getDevice(state.tenant,registerId);
+        if(!sameWorkspace()||state.selectedRegister!==registerId||state.reference!==reference)return;
+        state.offlineDevice=device;
+        if(!device?.snapshot||device.frozen)throw Error("Offline device is unavailable or frozen; reconnect.");
+        // Refresh the shared reservation before showing the cash form. The
+        // atomic queue operation still rechecks it when the receipt is saved.
+        openModal("offline-checkout");
+      }catch(error){if(sameWorkspace())toast(error.message,true);}
+      break;
+    }
     case "checkout":
     case "open-register":
     case "close-register":
