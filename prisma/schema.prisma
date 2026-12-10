@@ -1310,6 +1310,7 @@ model Device {
   location Location @relation(fields: [locationId], references: [id], onDelete: Restrict)
   register Register? @relation(fields: [registerId], references: [id], onDelete: SetNull)
   sales    Sale[]
+  offlineRegisterLeases OfflineRegisterLease[]
 
   @@unique([tenantId, deviceKey])
   @@index([tenantId, active])
@@ -1324,6 +1325,7 @@ model CatalogRevision {
 
   tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   items  CatalogSnapshotItem[]
+  offlineRegisterLeases OfflineRegisterLease[]
 
   @@unique([tenantId, revision])
   @@index([tenantId, createdAt])
@@ -1678,6 +1680,7 @@ model RegisterSession {
   sales        Sale[]
   cashMovements CashMovement[]
   payments Payment[]
+  offlineRegisterLeases OfflineRegisterLease[]
 
   @@index([tenantId, registerId, status])
   @@index([tenantId, locationId, openedAt])
@@ -1813,4 +1816,26 @@ model HubOrgNameReceipt {
   tenant Tenant @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   @@index([organizationId])
   @@map("hub_org_name_receipts")
+}
+
+// An issued offline snapshot is an unresolved register obligation until the
+// original browser explicitly confirms its local queue is frozen and empty.
+model OfflineRegisterLease {
+  id                String @id @default(cuid())
+  tenantId          String
+  registerSessionId String
+  deviceId          String
+  catalogRevision   Int
+  issuedBy          String
+  createdAt         DateTime @default(now())
+  reconciledAt      DateTime?
+  reconciledBy      String?
+
+  registerSession RegisterSession @relation(fields: [registerSessionId], references: [id], onDelete: Restrict)
+  device Device @relation(fields: [deviceId], references: [id], onDelete: Restrict)
+  revision CatalogRevision @relation(fields: [tenantId, catalogRevision], references: [tenantId, revision], onDelete: Restrict)
+
+  @@unique([tenantId, catalogRevision])
+  @@index([tenantId, registerSessionId, reconciledAt])
+  @@index([tenantId, deviceId, reconciledAt])
 }
