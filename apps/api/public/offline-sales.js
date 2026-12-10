@@ -46,6 +46,11 @@ export async function pendingSales(tenantId, userId) {
   return all.filter(row => row.tenantId === tenantId && row.userId === userId)
     .sort((a, b) => a.occurredAt.localeCompare(b.occurredAt));
 }
+// Only expose a boolean to the close workflow, never another cashier's sale details.
+export async function hasPendingRegisterSales(tenantId, registerId) {
+  const all = await operation('sales', 'readonly', store => store.getAll());
+  return all.some(row => row.tenantId === tenantId && row.body?.registerId === registerId);
+}
 export async function markConflict(record, message) {
   return operation('sales', 'readwrite', store => store.put({ ...record, conflict: message }));
 }

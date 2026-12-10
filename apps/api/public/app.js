@@ -1,5 +1,5 @@
 import { renderKpiReports } from './reports-ui.js';
-import { deviceKey, getDevice, saveDevice, queueCashSale, pendingSales, markConflict, removeSale } from './offline-sales.js';
+import { deviceKey, getDevice, saveDevice, queueCashSale, pendingSales, hasPendingRegisterSales, markConflict, removeSale } from './offline-sales.js';
 
 // Apply only an explicit saved preference; new visitors use the shared light theme.
 try {
@@ -1853,8 +1853,23 @@ document.addEventListener("submit", async (event) => {
         break;
       case "close-form": {
         const r = currentRegister();
+        const tenantId = state.tenant;
+        const userId = state.me?.userId;
+        const sessionId = r?.sessions?.[0]?.id;
+        if (!r || !sessionId || !userId) throw Error("An authorised open register is required.");
+        if (!state.demo) {
+          let pending;
+          try { pending = await hasPendingRegisterSales(tenantId, r.id); }
+          catch {
+            if (state.offlineDevice || state.pendingOffline.length)
+              throw Error("Offline cash storage could not be checked. Reconcile pending sales before closing.");
+          }
+          if (pending) throw Error("This browser holds pending cash sales for this register. Sync or reconcile them before closing.");
+        }
+        if (state.tenant !== tenantId || state.me?.userId !== userId || currentRegister()?.sessions?.[0]?.id !== sessionId)
+          throw Error("Register or workspace changed. Reopen the close form.");
         result = await api(
-          `/v1/register-sessions/${encodeURIComponent(r.sessions[0].id)}/close`,
+          `/v1/register-sessions/${encodeURIComponent(sessionId)}/close`,
           {
             method: "POST",
             body: JSON.stringify({
