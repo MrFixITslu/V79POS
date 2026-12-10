@@ -157,7 +157,7 @@ export async function markConflict(record, message) {
       request.onsuccess = () => {
         const current = request.result;
         // Another tab may already have reconciled this sale; never recreate it.
-        if (current && current.tenantId === record.tenantId && current.userId === record.userId)
+        if (current && sameQueuedSale(current,record))
           store.put({ ...current, conflict: message });
       };
       tx.oncomplete = () => resolve();
@@ -168,8 +168,27 @@ export async function markConflict(record, message) {
     db.close();
   }
 }
-export async function removeSale(clientReference) {
-  return operation('sales', 'readwrite', store => store.delete(clientReference));
+function sameQueuedSale(a,b) {
+  return a?.tenantId===b?.tenantId && a?.userId===b?.userId &&
+    a?.clientReference===b?.clientReference && a?.occurredAt===b?.occurredAt &&
+    JSON.stringify(a?.body)===JSON.stringify(b?.body);
+}
+export async function removeSale(record) {
+  const db=await database();
+  try {
+    return await new Promise((resolve,reject)=>{
+      const tx=db.transaction('sales','readwrite'),store=tx.objectStore('sales');
+      const req=store.get(record.clientReference);let failure;
+      req.onsuccess=()=>{
+        if(!req.result)return; // another tab already reconciled the same receipt
+        if(!sameQueuedSale(req.result,record)){
+          failure=Error('Pending sale changed; preserve both records for review.');tx.abort();return;
+        }
+        store.delete(record.clientReference);
+      };
+      tx.oncomplete=()=>resolve();tx.onerror=()=>reject(tx.error);tx.onabort=()=>reject(failure||tx.error);
+    });
+  } finally {db.close();}
 }
 
 // Recovery files are encrypted locally, never uploaded. Only the same verified
@@ -240,12 +259,16 @@ export async function importCashRecovery(tenantId,userId,passphrase,fileText,sti
         const req=devices.get(deviceKey(tenantId,registerId));
         req.onsuccess=()=>{if(req.result)devices.put({...req.result,frozen:true});};
       }
-      let added=0,existing=0;
+      let added=0,existing=0,failure;
       for(const row of data.rows) {
         const req=store.get(row.clientReference);
         req.onsuccess=()=>{
           if(req.result) {
-            // Never replace a pending record. A collision is retained for review.
+            // Never count a different receipt as a successful restore.
+            if(!sameQueuedSale(req.result,row)){
+              failure=Error('Recovery contains a conflicting reference. No rows imported; retain the encrypted file for review.');
+              tx.abort();return;
+            }
             existing++;
           } else {
             store.add({tenantId,userId,clientReference:row.clientReference,occurredAt:row.occurredAt,body:row.body,
@@ -254,7 +277,7 @@ export async function importCashRecovery(tenantId,userId,passphrase,fileText,sti
         };
       }
       tx.oncomplete=()=>resolve({added,existing});
-      tx.onerror=()=>reject(tx.error);tx.onabort=()=>reject(tx.error);
+      tx.onerror=()=>reject(tx.error);tx.onabort=()=>reject(failure||tx.error);
     });
   } finally { db.close(); }
 }

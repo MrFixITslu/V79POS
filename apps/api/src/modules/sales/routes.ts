@@ -104,6 +104,11 @@ export async function salesRoutes(app: FastifyInstance) {
       if (body.clientReference) {
         const existingSale = await tx.sale.findUnique({ where: { tenantId_clientReference: { tenantId: tenant.id, clientReference: body.clientReference } }, include: { lines: true, payments: true } });
         if (existingSale) {
+          // A reference is not an authorization token. A retry must never
+          // disclose an existing sale from a different location.
+          if (existingSale.locationId !== body.locationId)
+            throw conflict('Sale reference is already in use');
+          assertLocationAccess(request, existingSale.locationId);
           if (body.offline || existingSale.offline) {
             // Old receipts without a persisted fingerprint cannot prove exact replay.
             // Keep them intact and route ambiguous retries to manual reconciliation.

@@ -82,7 +82,7 @@ function clearWorkspaceData() {
   state.data = {}; state.loadErrors = {}; state.cart = []; state.reference = key();
   state.recordHint=null;state.recordSales=[];state.page="overview";state.search="";
   state.lastRegisterClose = null; state.selectedRegister = ""; state.offlineDevice = null;
-  state.pendingOffline = []; state.offlineStorageAvailable = false;
+  state.pendingOffline = []; state.offlineStorageAvailable = false; state.busy=false;
   document.querySelector("#dialog")?.remove();
 }
 function verifiedScope() {
@@ -652,7 +652,8 @@ async function prepareOfflineCash(allocations = []) {
   const register = currentRegister();
   if (!register?.sessions?.[0]) throw Error("Open the register before preparing offline sales.");
   const tenantId = state.tenant, userId = state.me.userId, sessionId = register.sessions[0].id;
-  const sameRegister = () => !state.demo && state.tenant === tenantId && state.me?.userId === userId &&
+  const current=verifiedScope();
+  const sameRegister = () => current() && state.tenant === tenantId && state.me?.userId === userId &&
     can("sales.create") && currentRegister()?.id === register.id &&
     currentRegister()?.sessions?.[0]?.id === sessionId;
   state.busy = true;
@@ -685,7 +686,7 @@ async function prepareOfflineCash(allocations = []) {
     if(!sameRegister())return;
     toast(record.frozen ? "Offline queue frozen; finish reconciliation before preparing again." : snapshot.existingAllocation ? "Existing device allocation recovered; no additional stock reserved." : "Offline catalogue and stock allocation prepared");
   } finally {
-    state.busy = false;
+    if(current())state.busy=false;
     if (sameRegister()) render();
   }
 }
@@ -734,8 +735,8 @@ async function saveOfflineCash(paid) {
     payments: [{ method: "CASH", amount: paid }]
   };
   const tenantId = state.tenant, userId = state.me.userId;
+  const sameWorkspace=verifiedScope();
   const updatedDevice=await queueCashSale({ tenantId, userId, clientReference: body.clientReference, occurredAt, body });
-  const sameWorkspace = () => !state.demo && state.tenant === tenantId && state.me?.userId === userId;
   if (!sameWorkspace()) return;
   if(currentRegister()?.id===body.registerId)state.offlineDevice=updatedDevice;
   // Queue persistence is the success boundary, even if a subsequent list refresh fails.
@@ -756,7 +757,8 @@ async function syncOfflineCash() {
   if (state.demo || !state.me || !can("sales.create")) throw Error("Reconnect to your authorised POS workspace.");
   if (state.busy) return;
   const tenantId = state.tenant, userId = state.me.userId;
-  const sameWorkspace = () => !state.demo && state.tenant === tenantId && state.me?.userId === userId && can("sales.create");
+  const current=verifiedScope();
+  const sameWorkspace = () => current() && can("sales.create");
   state.busy = true;
   try {
     const rows = await pendingSales(tenantId, userId);
@@ -770,7 +772,7 @@ async function syncOfflineCash() {
             receipt.registerId !== row.body.registerId || receipt.registerSessionId !== row.body.registerSessionId ||
             receipt.deviceId !== row.body.deviceId || receipt.offline !== true || !receipt.id)
           throw Object.assign(Error("Sync acknowledgement did not match the queued sale."), { status: 409 });
-        await removeSale(row.clientReference);
+        await removeSale(row);
         synced++;
       } catch (error) {
         // A server rejection needs an operator decision; a network failure remains retryable.
@@ -787,7 +789,7 @@ async function syncOfflineCash() {
     toast(`${synced} sale(s) synced; ${pending.length} pending`,
       pending.some(row => row.conflict));
   } finally {
-    state.busy = false;
+    if(current())state.busy=false;
     if (sameWorkspace()) render();
   }
 }
@@ -812,7 +814,7 @@ async function reconcileOfflineRegister() {
       await load();
       if(current())toast("Offline device reconciled. Other issued devices must also reconcile before register close.");
     }
-  } finally {state.busy=false;if(current())render();}
+  } finally {if(current()){state.busy=false;render();}}
 }
 function register() {
   if (!can("sales.create"))
