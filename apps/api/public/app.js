@@ -594,42 +594,59 @@ function totals() {
 }
 async function prepareOfflineCash() {
   if (state.demo || !state.me || !can("sales.create")) throw Error("Connect an authorised POS workspace.");
+  if (state.busy) return;
   const register = currentRegister();
   if (!register?.sessions?.[0]) throw Error("Open the register before preparing offline sales.");
-  let record = await getDevice(state.tenant, register.id);
-  if (!record) {
-    if (!can("devices.manage")) throw Error("An administrator must register this browser for offline sales first.");
-    const deviceKeyValue = crypto.randomUUID() + crypto.randomUUID();
-    await api("/v1/devices", { method: "POST", body: JSON.stringify({
-      name: "POS browser " + register.name, deviceKey: deviceKeyValue,
-      locationId: register.locationId, registerId: register.id
-    }) });
-    record = { key: deviceKey(state.tenant, register.id), deviceKey: deviceKeyValue };
+  const tenantId = state.tenant, userId = state.me.userId, sessionId = register.sessions[0].id;
+  const sameRegister = () => !state.demo && state.tenant === tenantId && state.me?.userId === userId &&
+    can("sales.create") && currentRegister()?.id === register.id &&
+    currentRegister()?.sessions?.[0]?.id === sessionId;
+  state.busy = true;
+  try {
+    let record = await getDevice(tenantId, register.id);
+    if (!sameRegister()) return;
+    if (!record) {
+      if (!can("devices.manage")) throw Error("An administrator must register this browser for offline sales first.");
+      const deviceKeyValue = crypto.randomUUID() + crypto.randomUUID();
+      await api("/v1/devices", { method: "POST", body: JSON.stringify({
+        name: "POS browser " + register.name, deviceKey: deviceKeyValue,
+        locationId: register.locationId, registerId: register.id
+      }) });
+      record = { key: deviceKey(tenantId, register.id), deviceKey: deviceKeyValue };
+      await saveDevice(record);
+    }
+    if (!sameRegister()) return;
+    const snapshot = await api("/v1/sync/bootstrap", {
+      method: "POST", body: JSON.stringify({ deviceKey: record.deviceKey })
+    });
+    if (snapshot.device.locationId !== register.locationId || snapshot.device.registerId !== register.id)
+      throw Error("Registered offline device does not match this register.");
+    record.snapshot = snapshot;
     await saveDevice(record);
+    if (!sameRegister()) return;
+    state.offlineDevice = record;
+    toast("Offline cash catalogue prepared");
+  } finally {
+    state.busy = false;
+    if (sameRegister()) render();
   }
-  const snapshot = await api("/v1/sync/bootstrap", {
-    method: "POST", body: JSON.stringify({ deviceKey: record.deviceKey })
-  });
-  if (snapshot.device.locationId !== register.locationId || snapshot.device.registerId !== register.id)
-    throw Error("Registered offline device does not match this register.");
-  record.snapshot = snapshot;
-  await saveDevice(record);
-  state.offlineDevice = record;
-  render();
-  toast("Offline cash catalogue prepared");
 }
 function offlineEstimate() {
   const snapshot = state.offlineDevice?.snapshot;
-  if (!snapshot || new Date(snapshot.expiresAt).getTime() <= Date.now())
+  if (!snapshot || state.offlineDevice.key !== deviceKey(state.tenant, state.selectedRegister) ||
+      !(new Date(snapshot.expiresAt).getTime() > Date.now()))
     throw Error("Offline catalogue expired. Reconnect and prepare it again.");
   const lines = state.cart.map(item => {
     const product = snapshot.products.find(row => row.productVariantId === item.id);
     if (!product) throw Error("A cart item is missing from the offline catalogue.");
     if (product.productType === "SERIALIZED" || product.productType === "LOT_TRACKED" || product.requiresExpiry)
       throw Error("Tracked serial and lot items require online checkout.");
+    const taxable = Number(product.sellPrice) * item.quantity;
+    const tax = taxable * Math.max(0, Number(product.taxRate));
+    if (!Number.isFinite(taxable + tax) || taxable < 0 || item.quantity <= 0)
+      throw Error("Invalid offline catalogue price or quantity.");
     return { productVariantId: item.id, quantity: item.quantity, discount: 0,
-      lineTotal: round(Number(product.sellPrice) * item.quantity *
-        (1 + Number(product.taxRate))) };
+      lineTotal: round(taxable + tax) };
   });
   return { lines, total: round(lines.reduce((sum, line) => sum + line.lineTotal, 0)) };
 }
@@ -650,12 +667,23 @@ async function saveOfflineCash(paid) {
     occurredAt, lines: estimate.lines.map(({ lineTotal, ...line }) => line),
     payments: [{ method: "CASH", amount: paid }]
   };
-  await queueCashSale({ tenantId: state.tenant, userId: state.me.userId,
-    clientReference: state.reference, occurredAt, body });
-  state.pendingOffline = await pendingSales(state.tenant, state.me.userId);
-  state.cart = [];
-  state.reference = key();
-  toast("Cash sale saved locally. Sync pending sales after reconnecting.");
+  const tenantId = state.tenant, userId = state.me.userId;
+  await queueCashSale({ tenantId, userId, clientReference: body.clientReference, occurredAt, body });
+  const sameWorkspace = () => !state.demo && state.tenant === tenantId && state.me?.userId === userId;
+  if (!sameWorkspace()) return;
+  // Queue persistence is the success boundary, even if a subsequent list refresh fails.
+  if (state.reference === body.clientReference) {
+    state.cart = [];
+    state.reference = key();
+  }
+  try {
+    const pending = await pendingSales(tenantId, userId);
+    if (sameWorkspace()) state.pendingOffline = pending;
+  } catch {
+    if (sameWorkspace()) toast("Cash sale saved; queue display unavailable. Reconcile before closing.", true);
+    return;
+  }
+  if (sameWorkspace()) toast("Cash sale saved locally. Sync pending sales after reconnecting.");
 }
 async function syncOfflineCash() {
   if (state.demo || !state.me || !can("sales.create")) throw Error("Reconnect to your authorised POS workspace.");
