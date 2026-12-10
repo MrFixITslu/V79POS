@@ -17,6 +17,17 @@ async function read(){const d=await db();try{return await new Promise((ok,fail)=
 async function cas(expected,next){const d=await db();try{return await new Promise((ok,fail)=>{const t=d.transaction('vault','readwrite'),s=t.objectStore('vault'),r=s.get('current');let err;
  r.onsuccess=()=>{if((r.result?.rev??null)!==expected){err=Error('Vault changed in another tab. Lock and unlock again; no new cash receipt saved.');t.abort();return;}s.put(next,'current');};
  t.oncomplete=()=>ok();t.onerror=()=>fail(t.error);t.onabort=()=>fail(err||t.error);});}finally{d.close();}}
+async function archiveReconciled(){
+ if(!data?.reconciled||data.queue.length||!record||!releaseLock)throw Error('Confirmed empty and reconciled vault required');
+ await checkOnline();
+ if(!confirm('Archive this reconciled encrypted vault and permit a new enrollment?'))return;
+ const d=await db();
+ try{await new Promise((ok,fail)=>{const t=d.transaction('vault','readwrite'),s=t.objectStore('vault'),r=s.get('current');
+  r.onsuccess=()=>{if(r.result?.rev!==record.rev){t.abort();return;}s.add(record,'archive:'+crypto.randomUUID());s.delete('current');};
+  t.oncomplete=ok;t.onerror=()=>fail(t.error);t.onabort=()=>fail(t.error||Error('Vault changed'));
+ });}finally{d.close();}
+ lock();msg('Reconciled vault archived. Prepare a new grant while online.');
+}
 async function derive(pass,salt){if(typeof pass!=='string'||pass.length<16||pass.length>256)throw Error('Use a unique offline passphrase of 16–256 characters.');
  const base=await crypto.subtle.importKey('raw',enc.encode(pass),'PBKDF2',false,['deriveKey']);
  return crypto.subtle.deriveKey({name:'PBKDF2',hash:'SHA-256',salt,iterations:600000},base,{name:'AES-GCM',length:256},false,['encrypt','decrypt']);}
@@ -40,7 +51,7 @@ async function hold(){
 }
 function lock(){data=null;secret=null;record=null;onlineMe=null;view.replaceChildren();releaseLock?.();releaseLock=null;void showLocked();}
 async function run(fn){if(busy)return;busy=true;controls.querySelectorAll('button').forEach(b=>b.disabled=true);view.querySelectorAll('button').forEach(b=>b.disabled=true);
- try{await fn();}catch(e){msg(e instanceof Error?e.message:'Operation unavailable',true);}finally{busy=false;controls.querySelectorAll('button').forEach(b=>b.disabled=false);view.querySelectorAll('button').forEach(b=>b.disabled=false);}}
+ try{await fn();}catch(e){msg(e instanceof Error?e.message:'Operation unavailable',true);}finally{busy=false;if(document.visibilityState==='hidden'&&data){lock();return;}controls.querySelectorAll('button').forEach(b=>b.disabled=false);view.querySelectorAll('button').forEach(b=>b.disabled=false);}}
 async function api(path,body){const r=await fetch(path,{credentials:'same-origin',cache:'no-store',redirect:'error',...(body===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})});
  const result=await r.json().catch(()=>({}));if(!r.ok)throw Error(result.message||result.error||'Online verification required');return result;}
 async function checkOnline(){const me=await api('/v1/me');if(data&&(me.tenantId!==data.tenantId||me.userId!==data.userId))throw Error('Original enrolled cashier and workspace required');return me;}
@@ -79,14 +90,14 @@ async function setup(me,register,requested,pass){
   deviceKey:crypto.randomUUID()+crypto.randomUUID(),requested,grant:null,queue:[],frozen:false,lastClock:Date.now()};
  const inner=await box(secret,enc.encode(JSON.stringify(initial))),outer=await box(deviceCipher,enc.encode(JSON.stringify(inner)));
  const next={rev:1,salt:b64(salt),signingKey:kp.privateKey,publicKey:b64(await crypto.subtle.exportKey('spki',kp.publicKey)),deviceCipher,outer};
- await cas(null,next);record=next;data=initial;await enrol();
+ await cas(null,next);record=next;data=initial;renewIdle();render();await enrol();
 }
 async function unlock(pass){
  await hold();
  try{record=await read();if(!record)throw Error('No enrolled vault');secret=await derive(pass,un64(record.salt));
   data=JSON.parse(dec.decode(await unbox(secret,JSON.parse(dec.decode(await unbox(record.deviceCipher,record.outer))))));
   if(data.grant){const verified=await verifyGrant(data.token,data.digest,data.serverPublicKey);if(JSON.stringify(verified)!==JSON.stringify(data.grant))throw Error('Stored grant changed');}
-  render();msg('Vault unlocked. Offline capture is limited to the signed grant.');
+  renewIdle();render();msg('Vault unlocked. Offline capture is limited to the signed grant.');
  }catch{lock();throw Error('Unable to unlock this device vault. Check passphrase and browser support.');}
 }
 function canCapture(){
@@ -161,6 +172,7 @@ function render(){
  view.append(el('p','Grant expires '+new Date(g.expiresAt).toLocaleString('en-LC')+' · '+data.queue.length+' pending · '+(data.reconciled?'Reconciled':data.frozen?'Frozen':canCapture()?'Cash capture ready':'Capture unavailable')));
  if(data.queue.length){button(view,'Sync pending receipts online',sync);button(view,'Export encrypted signed receipts',backup);}
  if(!data.reconciled&&!data.queue.length)button(view,'Freeze and reconcile online',reconcile);
+ if(data.reconciled)button(view,'Archive reconciled vault',archiveReconciled);
  if(!canCapture())return;
  const fields=[];
  for(const p of g.products){
@@ -183,7 +195,7 @@ async function showLocked(){
   await navigator.serviceWorker.register('/cold/sw.js',{scope:'/cold/'});await navigator.serviceWorker.ready;
   // Check the actual public-key verification algorithm before allocating stock.
   await crypto.subtle.generateKey('Ed25519',false,['sign','verify']);
-  onlineMe=await api('/v1/me');if(!onlineMe.permissions?.includes('*')&&!onlineMe.permissions?.includes('devices.manage'))throw Error('Manager allocation permission required');
+  onlineMe=await api('/v1/me');if(onlineMe.coldRestartEnabled!==true)throw Error('Cold restart pilot disabled');if(!onlineMe.permissions?.includes('*')&&!onlineMe.permissions?.includes('devices.manage'))throw Error('Manager allocation permission required');
   const [{registers},{products}]=await Promise.all([api('/v1/registers'),api('/v1/products')]);
   const opened=registers.filter(r=>r.sessions?.length);if(!opened.length)throw Error('Open a register online first');
   controls.replaceChildren();const selected=select(controls,'Open register',opened.map(r=>[r.id,r.name]));
@@ -195,12 +207,15 @@ async function showLocked(){
    const requested=fields.map(f=>({productVariantId:f.p.id,quantity:Number(f.i.value||0)})).filter(x=>x.quantity>0);
    if(!requested.length)throw Error('Allocate physically segregated stock first');
    const r=opened.find(r=>r.id===selected.value);const v=pass.value;pass.value='';confirm.value='';
-   await setup(onlineMe,r,requested,v);
+   try{await setup(onlineMe,r,requested,v);}catch(e){if(!data)lock();else render();throw e;}
   });
  });
  const file=input(controls,'Restore signed receipts online (encrypted file)','file'),recover=input(controls,'Recovery passphrase','password');
  button(controls,'Replay encrypted recovery',async()=>{const p=recover.value;recover.value='';await restorePortable(file.files?.[0],p);});
 }
+document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='hidden'&&!busy&&data)lock();});
+let idle;function renewIdle(){clearTimeout(idle);idle=setTimeout(()=>{if(data&&!busy)lock();else if(data)renewIdle();},5*60*1000);}
+window.addEventListener('pointerdown',renewIdle);window.addEventListener('keydown',renewIdle);
 window.addEventListener('pagehide',()=>{data=null;secret=null;record=null;releaseLock?.();releaseLock=null;});
 window.addEventListener('beforeunload',e=>{if(busy){e.preventDefault();e.returnValue='';}});
 showLocked().catch(e=>msg(e.message,true));

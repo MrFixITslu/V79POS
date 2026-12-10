@@ -42,12 +42,17 @@ export async function lostDeviceRecoveryRoutes(app:FastifyInstance){
  app.get('/v1/sync/recovery/obligations',{preHandler:requirePermission('devices.manage')},async request=>{
   requireRecovery();
   const rows=await serializable(async tx=>tx.offlineRegisterLease.findMany({where:{tenantId:request.auth.tenantId,reconciledAt:null,
-   device:{locationId:request.auth.allLocations?undefined:{in:[...request.auth.locationIds]}}},include:{device:{select:{name:true,locationId:true,registerId:true}}},take:100,orderBy:{createdAt:'desc'}}));
+   device:{locationId:request.auth.allLocations?undefined:{in:[...request.auth.locationIds]}}},select:{id:true,tenantId:true,deviceId:true,registerSessionId:true,catalogRevision:true,issuedBy:true,createdAt:true,revision:{select:{expiresAt:true}},device:{select:{name:true,locationId:true,registerId:true,active:true}}},take:100,orderBy:{createdAt:'desc'}}));
   return {obligations:rows};
  });
  app.get('/v1/sync/recovery/:id/position',{preHandler:requirePermission('devices.manage')},async request=>{
   requireRecovery();const {id}=z.object({id:z.string().min(1).max(180)}).parse(request.params);
   return serializable(async tx=>{const lease=await exactLease(tx,request,id);if(lease.reconciledAt)throw conflict('Already reconciled');return {leaseId:id,...await position(tx,lease)};});
+ });
+ app.get('/v1/sync/recovery/:id/incident',{preHandler:requirePermission('devices.manage')},async request=>{
+  requireRecovery();const {id}=z.object({id:z.string().min(1).max(180)}).parse(request.params);
+  return serializable(async tx=>{const incident=await tx.offlineRecoveryIncident.findFirst({where:{id,tenantId:request.auth.tenantId}});
+   if(!incident)throw notFound('Incident unavailable');await exactLease(tx,request,incident.leaseId);return incident;});
  });
  app.post('/v1/sync/recovery/propose',{preHandler:requirePermission('devices.manage')},async request=>{
   requireRecovery();const b=proposalSchema.parse(request.body);
