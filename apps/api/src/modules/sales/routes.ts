@@ -83,9 +83,30 @@ export async function salesRoutes(app: FastifyInstance) {
     return serializable(async tx => {
       const tenant = await tx.tenant.findUnique({ where: { id: request.auth.tenantId } });
       if (!tenant?.active) throw notFound('Tenant not found');
+      if (body.offline && body.payments.some(payment => payment.method !== 'CASH')) {
+        throw conflict('Offline sales may only record cash received; external payments require online confirmation');
+      }
       if (body.clientReference) {
         const existingSale = await tx.sale.findUnique({ where: { tenantId_clientReference: { tenantId: tenant.id, clientReference: body.clientReference } }, include: { lines: true, payments: true } });
-        if (existingSale) return existingSale;
+        if (existingSale) {
+          if (body.offline || existingSale.offline) {
+            const sortedLines = (lines: { productVariantId: string; quantity: number }[]) =>
+              lines.map(line => `${line.productVariantId}:${line.quantity}`).sort().join('|');
+            const sameLines = sortedLines(existingSale.lines.map(line => ({
+              productVariantId: line.productVariantId, quantity: line.quantity.toNumber()
+            }))) === sortedLines(body.lines);
+            const samePayments = existingSale.payments.length === body.payments.length &&
+              existingSale.payments[0]?.method === 'CASH' && body.payments[0]?.method === 'CASH' &&
+              existingSale.payments[0].amount.toNumber() === body.payments[0].amount;
+            if (existingSale.locationId !== body.locationId || existingSale.registerId !== (body.registerId ?? null) ||
+                existingSale.deviceId !== (body.deviceId ?? null) || existingSale.customerId !== (body.customerId ?? null) ||
+                existingSale.offline !== body.offline || existingSale.completedAt?.getTime() !== body.occurredAt?.getTime() ||
+                !sameLines || !samePayments) {
+              throw conflict('Sale reference is already used for a different sale');
+            }
+          }
+          return existingSale;
+        }
       }
       const effectiveAt = body.offline ? body.occurredAt : new Date();
       if (body.offline && (!body.deviceId || !body.clientReference || !body.catalogRevision || !body.occurredAt)) throw conflict('Offline sales require deviceId, clientReference, catalogRevision and occurredAt');
