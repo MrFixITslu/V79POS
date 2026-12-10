@@ -1,5 +1,5 @@
 import { renderKpiReports } from './reports-ui.js';
-import { deviceKey, getDevice, saveDevice, queueCashSale, pendingSales, hasPendingRegisterSales, markConflict, removeSale } from './offline-sales.js';
+import { deviceKey, getDevice, saveDevice, queueCashSale, pendingSales, hasPendingRegisterSales, markConflict, removeSale, exportCashRecovery, importCashRecovery } from './offline-sales.js';
 
 // Apply only an explicit saved preference; new visitors use the shared light theme.
 try {
@@ -71,7 +71,21 @@ const state = {
   loadErrors: {},
   offlineDevice: null,
   pendingOffline: [],
+  offlineStorageAvailable: false,
 };
+let workspaceGeneration = 0;
+function clearWorkspaceData() {
+  workspaceGeneration++;
+  state.token = ""; state.tenant = ""; state.me = null; state.demo = false;
+  state.data = {}; state.loadErrors = {}; state.cart = []; state.reference = key();
+  state.lastRegisterClose = null; state.selectedRegister = ""; state.offlineDevice = null;
+  state.pendingOffline = []; state.offlineStorageAvailable = false;
+  document.querySelector("#dialog")?.remove();
+}
+function verifiedScope() {
+  const generation=workspaceGeneration, tenant=state.tenant, user=state.me?.userId;
+  return () => generation===workspaceGeneration && !state.demo && !!user && state.tenant===tenant && state.me?.userId===user;
+}
 let toastTimer;
 function toast(message, error = false) {
   toastBox.textContent = message;
@@ -237,6 +251,7 @@ async function api(path, options = {}) {
     throw Error(
       "Demo mode is read-only. Connect a Hub account to save changes.",
     );
+  const generation = workspaceGeneration;
   const response = await fetch(path, {
     ...options,
     headers: {
@@ -253,10 +268,10 @@ async function api(path, options = {}) {
   } catch {
     body = {};
   }
+  if (generation !== workspaceGeneration) throw Error("Workspace changed. Request discarded.");
   if (!response.ok) {
     if (response.status === 401) {
-      state.token = "";
-      state.me = null;
+      clearWorkspaceData();
       renderUnauthenticated();
     }
     const error = Error(body.message || body.error || `Request failed (${response.status})`);
@@ -310,6 +325,8 @@ async function load() {
     state.selectedRegister = "reg1";
     return;
   }
+  const current = verifiedScope();
+  if (!current()) return;
   const requests = [
     ["products", "/v1/products", "catalogue.read"],
     ["registers", "/v1/registers", "register.read"],
@@ -332,6 +349,7 @@ async function load() {
       can(permission) ? normalizeLoadedData(key, await api(path)) : (key === "dashboard" ? {} : key === "team" ? { members: [] } : []),
     ]),
   );
+  if (!current()) return;
   state.loadErrors = {};
   for (const [index, result] of results.entries()) {
     if (result.status === "fulfilled") {
@@ -348,11 +366,17 @@ async function load() {
   )
     state.selectedRegister = state.data.registers?.[0]?.id || "";
   try {
-    state.offlineDevice = state.selectedRegister ? await getDevice(state.tenant, state.selectedRegister) : null;
-    state.pendingOffline = await pendingSales(state.tenant, state.me.userId);
+    const device = state.selectedRegister ? await getDevice(state.tenant, state.selectedRegister) : null;
+    if (!current()) return;
+    const pending = can("sales.create") ? await pendingSales(state.tenant, state.me.userId) : [];
+    if (!current()) return;
+    state.offlineDevice = device;
+    state.pendingOffline = pending;
+    state.offlineStorageAvailable = true;
   } catch {
+    if (!current()) return;
     state.offlineDevice = null;
-    state.pendingOffline = [];
+    state.offlineStorageAvailable = false;
     toast("Offline queue storage is unavailable on this browser.", true);
   }
   if (!can("register.read") || state.loadErrors.registers) state.lastRegisterClose = null;
@@ -530,6 +554,15 @@ function pageContent() {
   }
   return pages[state.page]();
 }
+function recoveryNotice() {
+  if (state.demo || !state.me || !can("sales.create")) return "";
+  const count = state.pendingOffline.length;
+  return `<details class="notice" ${count || !state.offlineStorageAvailable ? "open" : ""}><summary><strong>Offline cash recovery</strong> · ${state.offlineStorageAvailable ? h(count) + " pending sale(s)" : "Queue status unavailable"}</summary>
+    <p>Recover pending sales after a verified online sign-in, even if register data is unavailable. Never clear browser storage until reconciliation. Back up the encrypted queue before changing devices.</p>
+    <div class="actions"><button class="btn" data-action="sync-offline" ${count && state.offlineStorageAvailable && !state.busy ? "" : "disabled"}>Sync pending sales</button><button class="btn" data-action="backup-offline" ${count && state.offlineStorageAvailable && !state.busy ? "" : "disabled"}>Export encrypted recovery</button><button class="btn" data-action="restore-offline" ${state.offlineStorageAvailable && !state.busy ? "" : "disabled"}>Restore encrypted recovery</button></div>
+    ${state.pendingOffline.filter(row => row.conflict).map(row => `<p role="alert">Sale ${h(row.clientReference)} needs review: ${h(row.conflict)}</p>`).join("")}
+    <small>Keep the recovery passphrase separate from the file. Import does not charge a payment, overwrite existing pending sales or authorise a sale. The server checks every replay.</small></details>`;
+}
 function render() {
   if (!state.me && !state.demo) return renderUnauthenticated();
   if (!state.demo && state.me?.roleKey === "TECHNICIAN") { window.location.replace("/technician"); return; }
@@ -543,7 +576,7 @@ function render() {
       const rows = allowed.filter(([id]) => ids.includes(id));
       return rows.length ? `<div class="nav-group"><div class="nav-label">${group}</div>${rows.map(navButton).join("")}</div>` : "";
     }).join("");
-  root.innerHTML = `<div class="shell"><aside class="sidebar"><div class="brand"><img src="/brand/icon-64.png" width="44" height="44" alt=""><span>Vision79 <b>POS</b><small>COMMERCE WORKSPACE</small></span></div><nav class="nav" aria-label="Main navigation">${nav}</nav><div class="sidebar-foot"><strong>${state.demo ? "Demo workspace" : "Hub workspace"}</strong><span>${state.demo ? "Sample data · no changes saved" : `Role: ${h(title)}`}</span></div><a class="hub-link" href="https://hub.v79sl.com/">← Back to Vision79 Hub</a><div class="sidebar-tagline">From Idea to Advantage.</div></aside><div class="work"><header class="topbar"><div><div class="top-eyebrow">Vision79 / Point of sale</div><strong>${h(label)}</strong><div class="meta">${state.demo ? "Demo · sample data" : h(title)}</div></div><div class="top-actions"><button class="btn compact" data-action="theme" aria-label="${document.documentElement.dataset.theme === "dark" ? "Switch to light appearance" : "Switch to dark appearance"}">${document.documentElement.dataset.theme === "dark" ? "Light mode" : "Dark mode"}</button><button class="btn compact" data-action="refresh">Refresh</button><button class="btn compact" data-action="signout">${state.demo ? "Exit demo" : "Sign out"}</button></div></header><main class="content" id="main" tabindex="-1">${state.demo ? '<div class="notice demo-notice">Demo workspace · sample data · sales and changes are never saved.</div>' : ""}${loadNotice()}${pageContent()}</main><footer class="workspace-footer">Vision79 POS <span>Currency: XCD (EC$) · Powered by Vision79 Digital</span></footer></div></div>`;
+  root.innerHTML = `<div class="shell"><aside class="sidebar"><div class="brand"><img src="/brand/icon-64.png" width="44" height="44" alt=""><span>Vision79 <b>POS</b><small>COMMERCE WORKSPACE</small></span></div><nav class="nav" aria-label="Main navigation">${nav}</nav><div class="sidebar-foot"><strong>${state.demo ? "Demo workspace" : "Hub workspace"}</strong><span>${state.demo ? "Sample data · no changes saved" : `Role: ${h(title)}`}</span></div><a class="hub-link" href="https://hub.v79sl.com/">← Back to Vision79 Hub</a><div class="sidebar-tagline">From Idea to Advantage.</div></aside><div class="work"><header class="topbar"><div><div class="top-eyebrow">Vision79 / Point of sale</div><strong>${h(label)}</strong><div class="meta">${state.demo ? "Demo · sample data" : h(title)}</div></div><div class="top-actions"><button class="btn compact" data-action="theme" aria-label="${document.documentElement.dataset.theme === "dark" ? "Switch to light appearance" : "Switch to dark appearance"}">${document.documentElement.dataset.theme === "dark" ? "Light mode" : "Dark mode"}</button><button class="btn compact" data-action="refresh">Refresh</button><button class="btn compact" data-action="signout">${state.demo ? "Exit demo" : "Sign out"}</button></div></header><main class="content" id="main" tabindex="-1">${state.demo ? '<div class="notice demo-notice">Demo workspace · sample data · sales and changes are never saved.</div>' : ""}${loadNotice()}${recoveryNotice()}${pageContent()}</main><footer class="workspace-footer">Vision79 POS <span>Currency: XCD (EC$) · Powered by Vision79 Digital</span></footer></div></div>`;
   // Keep the current section visible in the horizontal mobile navigation.
   // Scroll only the navigation region; never move the checkout/document viewport.
   const navigation = document.querySelector(".nav");
@@ -1498,6 +1531,8 @@ function openModal(name) {
     );
 }
 async function connect(token, tenant) {
+  clearWorkspaceData();
+  const generation=workspaceGeneration;
   state.token = token.trim();
   state.tenant = tenant.trim();
   state.demo = false;
@@ -1505,14 +1540,16 @@ async function connect(token, tenant) {
   state.loadErrors = {};
   state.lastRegisterClose = null;
   try {
-    state.me = await api("/v1/me");
+    const me = await api("/v1/me");
+    if (generation !== workspaceGeneration) return;
+    state.me = me;
     state.tenant = state.me.tenantId;
     await load();
     render();
     toast("Workspace connected");
   } catch (err) {
-    state.token = "";
-    state.me = null;
+    if (generation !== workspaceGeneration) return;
+    clearWorkspaceData();
     renderUnauthenticated();
     toast(`Could not connect: ${err.message}`, true);
   }
@@ -1546,9 +1583,11 @@ if (window.opener)
   window.opener.postMessage({ type: "v79-pos-ready" }, hubOrigin);
 const params = new URLSearchParams(location.hash.replace(/^#/, ""));
 async function connectCookie() {
-  state.token = '';
-  state.demo = false;
-  state.me = await api('/v1/me');
+  clearWorkspaceData();
+  const generation=workspaceGeneration;
+  const me=await api('/v1/me');
+  if(generation!==workspaceGeneration)return;
+  state.me=me;
   state.tenant = state.me.tenantId;
   await load();
   render();
@@ -1580,6 +1619,31 @@ document.addEventListener("submit", async (event) => {
   try {
     let result;
     switch (form.id) {
+      case "offline-backup-form":
+      case "offline-restore-form": {
+        if (!state.me || state.demo || !can("sales.create")) throw Error("Sign in to the authorised cashier workspace.");
+        const current=verifiedScope(), tenant=state.tenant, user=state.me.userId;
+        const passphrase=String(v.get("passphrase")||"");
+        if(form.id==="offline-backup-form") {
+          if(passphrase!==String(v.get("confirmPassphrase")||"")) throw Error("Passphrases do not match.");
+          const encrypted=await exportCashRecovery(tenant,user,passphrase);
+          if(!current())return;
+          const url=URL.createObjectURL(new Blob([encrypted],{type:"application/json"}));
+          const link=document.createElement("a");link.href=url;link.download="v79-pos-cash-recovery.json";
+          link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+          toast("Encrypted recovery file prepared. Keep it and its passphrase separate.");
+        } else {
+          const file=v.get("recoveryFile");
+          if(!(file instanceof File)||!file.size||file.size>2*1024*1024)throw Error("Select a recovery file up to 2 MB.");
+          const result=await importCashRecovery(tenant,user,passphrase,await file.text(),current);
+          if(!current())return;
+          const pending=await pendingSales(tenant,user);
+          if(!current())return;
+          state.pendingOffline=pending;
+          toast(`${result.added} restored; ${result.existing} existing references retained. Sync to verify with server.`);
+        }
+        document.querySelector("#dialog")?.remove(); render(); return;
+      }
       case "offline-form":
         await saveOfflineCash(Number(v.get("paid")));
         document.querySelector("#dialog")?.close();
@@ -2197,24 +2261,31 @@ root.addEventListener("click", async (event) => {
       break;
     }
     case "demo":
+      clearWorkspaceData();
       state.demo = true;
       state.me = { roleKey: "OWNER", permissions: ["*"] };
       await load();
       render();
       break;
-    case "signout":
-      if (!state.demo) await fetch('/auth/logout', { method: 'POST', cache: 'no-store' }).catch(() => {});
-      state.token = "";
-      state.me = null;
-      state.demo = false;
-      state.cart = [];
-      state.data = {};
-      state.loadErrors = {};
-      state.lastRegisterClose = null;
-      state.offlineDevice = null;
-      state.pendingOffline = [];
+    case "signout": {
+      const live=!state.demo;
+      clearWorkspaceData();
       renderUnauthenticated();
+      if(live) await fetch('/auth/logout',{method:'POST',cache:'no-store'}).catch(()=>{});
       break;
+    }
+    case "backup-offline":
+    case "restore-offline": {
+      if(!state.me||state.demo||!can("sales.create")||state.busy)break;
+      const backup=target.dataset.action==="backup-offline";
+      const form=backup?"offline-backup-form":"offline-restore-form";
+      const fields=backup?field("confirmPassphrase","Confirm recovery passphrase","password","","required minlength=16 maxlength=256 autocomplete=off"):
+        '<label>Encrypted recovery file<input name="recoveryFile" type="file" accept=".json,application/json" required></label>';
+      modal(backup?"Export encrypted cash recovery":"Restore encrypted cash recovery",
+        field("passphrase","Recovery passphrase (at least 16 characters)","password","","required minlength=16 maxlength=256 autocomplete=off")+fields,
+        form,backup?"Export encrypted file":"Restore pending sales");
+      break;
+    }
     case "refresh":
       try {
         await load();
