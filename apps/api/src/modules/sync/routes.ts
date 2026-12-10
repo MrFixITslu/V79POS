@@ -6,7 +6,8 @@ import { writeAudit } from '../../lib/audit.js';
 import { serializable } from '../../lib/transactions.js';
 import { Prisma } from '@prisma/client';
 import { conflict, notFound } from '../../lib/errors.js';
-import { assertLocationAccess, requirePermission } from '../auth/context.js';
+import { assertLocationAccess, hasPermission, requirePermission } from '../auth/context.js';
+import { reserveOfflineStock, offlineStockRemaining, releaseOfflineStock } from './offlineStock.js';
 
 export async function syncRoutes(app: FastifyInstance) {
   app.post('/v1/devices', { preHandler: requirePermission('devices.manage') }, async request => {
@@ -33,7 +34,11 @@ export async function syncRoutes(app: FastifyInstance) {
   });
 
   app.post('/v1/sync/bootstrap', { preHandler: requirePermission('sales.create') }, async request => {
-    const body = z.object({ deviceKey: z.string().min(8) }).parse(request.body);
+    const body = z.object({ deviceKey: z.string().min(8).max(120), allocations:z.array(z.object({
+      productVariantId:z.string().min(1).max(200),quantity:z.number().positive().max(1000000).refine(n=>new Prisma.Decimal(n).decimalPlaces()<=4)
+    }).strict()).max(100).default([]) }).strict().parse(request.body);
+    if(new Set(body.allocations.map(a=>a.productVariantId)).size!==body.allocations.length)throw conflict('Duplicate offline allocation');
+    if(body.allocations.length&&!hasPermission(request.auth,'devices.manage'))throw conflict('Manager permission is required to allocate offline stock');
     // Read device, catalogue and revision in a single transaction. Concurrent
     // revision allocation may encounter a unique collision before SSI retries.
     for (let attempt = 1; attempt <= 3; attempt++) {
@@ -56,8 +61,10 @@ export async function syncRoutes(app: FastifyInstance) {
             if (existing.registerSessionId !== session.id)
               throw conflict('This device has an unreconciled earlier register session');
             const revision = await tx.catalogRevision.findUniqueOrThrow({ where: { tenantId_revision: { tenantId: tenant.id, revision: existing.catalogRevision } }, include: { items: { include: { productVariant: { include: { product: true } } } } } });
+            const remaining=await offlineStockRemaining(tx,{id:existing.id,tenantId:tenant.id,locationId:device.locationId,deviceId:device.id,userId:request.auth.userId});
             return { device: { id: device.id, locationId: device.locationId, registerId: register.id },
               registerSessionId: session.id, revision: revision.revision, expiresAt: revision.expiresAt,
+              remainingAllocations:remaining, existingAllocation:true,
               catalogueProof: issueOfflineCatalogueProof({ tenantId: tenant.id, deviceId: device.id, locationId: device.locationId, registerId: register.id, revision: revision.revision }),
               products: revision.items.filter(i => i.active).map(i => ({ productVariantId: i.productVariantId, sku: i.sku, barcode: i.productVariant.barcode, name: i.name, sellPrice: i.sellPrice, taxRate: i.taxRate, trackStock: i.productVariant.trackStock, productType: i.productVariant.product.productType, requiresExpiry: i.productVariant.requiresExpiry })) };
           }
@@ -66,11 +73,17 @@ export async function syncRoutes(app: FastifyInstance) {
           const variants = await tx.productVariant.findMany({ where: { tenantId: tenant.id, active: true, product: { active: true } }, include: { product: { select: { name: true, productType: true } } } });
           const revision = await tx.catalogRevision.create({ data: { tenantId: tenant.id, revision: (latest?.revision ?? 0) + 1, expiresAt } });
           if (variants.length) await tx.catalogSnapshotItem.createMany({ data: variants.map(v => ({ catalogRevisionId: revision.id, productVariantId: v.id, sku: v.sku, name: `${v.product.name} — ${v.name}`, sellPrice: v.sellPrice, taxRate: v.taxRate, active: true })) });
-          await tx.offlineRegisterLease.create({ data: { tenantId: tenant.id, deviceId: device.id, registerSessionId: session.id, catalogRevision: revision.revision, issuedBy: request.auth.userId } });
+          const eligible=new Set(variants.filter(v=>v.trackStock&&!v.requiresExpiry&&!['SERIALIZED','LOT_TRACKED'].includes(v.product.productType)).map(v=>v.id));
+          if(body.allocations.some(a=>!eligible.has(a.productVariantId)))throw conflict('Offline stock must be an active standard tracked product');
+          const lease=await tx.offlineRegisterLease.create({ data: { tenantId: tenant.id, deviceId: device.id, registerSessionId: session.id, catalogRevision: revision.revision, issuedBy: request.auth.userId } });
+          const scope={id:lease.id,tenantId:tenant.id,locationId:device.locationId,deviceId:device.id,userId:request.auth.userId};
+          await reserveOfflineStock(tx,scope,body.allocations);
+          const remaining=await offlineStockRemaining(tx,scope);
           await writeAudit(tx, { tenantId: tenant.id, actorUserId: request.auth.userId, action: 'offline.register_issued', resourceType: 'RegisterSession', resourceId: session.id, deviceId: device.id, after: { catalogRevision: revision.revision } });
           await tx.device.update({ where: { id: device.id }, data: { lastSeenAt: new Date() } });
           return { device: { id: device.id, locationId: device.locationId, registerId: register.id },
             registerSessionId: session.id, revision: revision.revision, expiresAt,
+            remainingAllocations:remaining, existingAllocation:false,
             catalogueProof: issueOfflineCatalogueProof({ tenantId: tenant.id, deviceId: device.id, locationId: device.locationId, registerId: register.id, revision: revision.revision }),
             products: variants.map(v => ({ productVariantId: v.id, sku: v.sku, barcode: v.barcode, name: `${v.product.name} — ${v.name}`, sellPrice: v.sellPrice, taxRate: v.taxRate, trackStock: v.trackStock, productType: v.product.productType, requiresExpiry: v.requiresExpiry })) };
         });
@@ -99,6 +112,7 @@ export async function syncRoutes(app: FastifyInstance) {
         throw conflict('Offline register obligation does not match this device and session');
       if (!lease.reconciledAt) {
         if (lease.registerSession.status !== 'OPEN') throw conflict('Closed register requires manual cash reconciliation');
+        await releaseOfflineStock(tx,{id:lease.id,tenantId,locationId:device.locationId,deviceId:device.id,userId:request.auth.userId});
         await tx.offlineRegisterLease.update({ where: { id: lease.id }, data: { reconciledAt: new Date(), reconciledBy: request.auth.userId } });
         await writeAudit(tx, { tenantId, actorUserId: request.auth.userId, action: 'offline.register_reconciled', resourceType: 'RegisterSession', resourceId: lease.registerSessionId, deviceId: device.id, after: { catalogRevision: lease.catalogRevision, deviceAttestedFrozenAndEmpty: true } });
       }

@@ -9,7 +9,8 @@ import { conflict, notFound } from '../../lib/errors.js';
 import { emitEvent } from '../../lib/outbox.js';
 import { writeAudit } from '../../lib/audit.js';
 import { assertLocationAccess, hasPermission, requirePermission } from '../auth/context.js';
-import { postInventoryMovement, availableFromBalance } from '../inventory/service.js';
+import { postInventoryMovement } from '../inventory/service.js';
+import { consumeOfflineStock } from '../sync/offlineStock.js';
 import { consumeFifoCost } from '../inventory/costing.js';
 import { resolvePromotions, resolveUnitPrices, promotionDiscount } from '../pricing/service.js';
 import { creditInternalTender, debitInternalTender, earnLoyalty } from '../value/service.js';
@@ -118,6 +119,7 @@ export async function salesRoutes(app: FastifyInstance) {
       if (body.offline && (!body.deviceId || !body.clientReference || !body.catalogRevision || !body.occurredAt)) throw conflict('Offline sales require deviceId, clientReference, catalogRevision and occurredAt');
       if (body.occurredAt && body.occurredAt.getTime() > Date.now() + 5 * 60_000) throw conflict('Sale time cannot be in the future');
       let offlineRevision: { id: string; revision: number; createdAt: Date; expiresAt: Date } | null = null;
+      let offlineLeaseId: string | null = null;
       if (body.offline) {
         if (!tenant.offlineSalesEnabled) throw conflict('Offline sales are disabled for this tenant');
         const device = await tx.device.findFirst({ where: { id: body.deviceId, tenantId: tenant.id, locationId: body.locationId, active: true } });
@@ -132,6 +134,7 @@ export async function salesRoutes(app: FastifyInstance) {
         const lease = await tx.offlineRegisterLease.findUnique({ where: { tenantId_catalogRevision: { tenantId: tenant.id, catalogRevision: body.catalogRevision! } } });
         if (!lease || lease.deviceId !== device.id || lease.registerSessionId !== body.registerSessionId || lease.reconciledAt)
           throw conflict('Offline register obligation is missing, mismatched or already reconciled; retain cash receipt for review');
+        offlineLeaseId=lease.id;
         if (effectiveAt! < offlineRevision.createdAt || effectiveAt! > offlineRevision.expiresAt) throw conflict('Offline sale occurred outside the catalogue snapshot validity window');
         await tx.device.update({ where: { id: device.id }, data: { lastSeenAt: new Date() } });
       }
@@ -283,6 +286,11 @@ export async function salesRoutes(app: FastifyInstance) {
         const calculated = totals.lines[index];
         let unitCost = line.variant.baseCost;
         if (line.variant.trackStock) {
+          if(body.offline) {
+            if(!offlineLeaseId||!body.deviceId)throw conflict('Offline stock reservation required');
+            if(new Prisma.Decimal(line.quantity).decimalPlaces()>4)throw conflict('Offline quantity precision exceeds stock precision');
+            await consumeOfflineStock(tx,{id:offlineLeaseId,tenantId:tenant.id,locationId:body.locationId,deviceId:body.deviceId,userId:request.auth.userId},line.variant.id,line.quantity);
+          }
           await postInventoryMovement(tx, {
             tenantId: tenant.id,
             locationId: body.locationId,
@@ -293,19 +301,8 @@ export async function salesRoutes(app: FastifyInstance) {
             referenceId: sale.id,
             performedBy: request.auth.userId,
             deviceId: body.deviceId,
-            allowNegative: body.offline
+            allowNegative: false
           });
-          if (body.offline) {
-            const balance = await tx.inventoryBalance.findUnique({ where: { tenantId_locationId_productVariantId: { tenantId: tenant.id, locationId: body.locationId, productVariantId: line.variant.id } } });
-            if (balance) {
-              const available = availableFromBalance(balance);
-              if (available.lt(0)) await tx.inventoryException.upsert({
-                where: { tenantId_saleId_productVariantId_type: { tenantId: tenant.id, saleId: sale.id, productVariantId: line.variant.id, type: 'OFFLINE_OVERSELL' } },
-                create: { tenantId: tenant.id, locationId: body.locationId, saleId: sale.id, productVariantId: line.variant.id, type: 'OFFLINE_OVERSELL', quantityShort: available.abs() },
-                update: { quantityShort: available.abs(), resolvedAt: null, resolvedBy: null }
-              });
-            }
-          }
           unitCost = await consumeFifoCost(tx, {
             tenantId: tenant.id,
             locationId: body.locationId,
