@@ -1836,6 +1836,6 @@ model OfflineRegisterLease {
   revision CatalogRevision @relation(fields: [tenantId, catalogRevision], references: [tenantId, revision], onDelete: Restrict)
 
   @@unique([tenantId, catalogRevision])
-  @@index([tenantId, registerSessionId, reconciledAt])
-  @@index([tenantId, deviceId, reconciledAt])
+  @@index([tenantId, registerSessionId, reconciledAt], map: "offline_lease_session_idx")
+  @@index([tenantId, deviceId, reconciledAt], map: "offline_lease_device_idx")
 }

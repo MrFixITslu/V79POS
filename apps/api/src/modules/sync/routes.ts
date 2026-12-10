@@ -12,11 +12,24 @@ export async function syncRoutes(app: FastifyInstance) {
   app.post('/v1/devices', { preHandler: requirePermission('devices.manage') }, async request => {
     const body = z.object({ name: z.string().min(1).max(100), deviceKey: z.string().min(8).max(120), locationId: z.string(), registerId: z.string().optional() }).parse(request.body);
     assertLocationAccess(request, body.locationId);
-    if (body.registerId) {
-      const register = await prisma.register.findFirst({ where: { id: body.registerId, tenantId: request.auth.tenantId, locationId: body.locationId } });
-      if (!register) throw notFound('Register not found at the selected location');
-    }
-    return prisma.device.upsert({ where: { tenantId_deviceKey: { tenantId: request.auth.tenantId, deviceKey: body.deviceKey } }, create: { tenantId: request.auth.tenantId, ...body }, update: { name: body.name, locationId: body.locationId, registerId: body.registerId, active: true } });
+    return serializable(async tx => {
+      const tenantId = request.auth.tenantId;
+      const existing = await tx.device.findUnique({ where: { tenantId_deviceKey: { tenantId, deviceKey: body.deviceKey } } });
+      if (existing) {
+        assertLocationAccess(request, existing.locationId);
+        const nextRegisterId = body.registerId ?? existing.registerId;
+        if (existing.locationId !== body.locationId || existing.registerId !== nextRegisterId) {
+          const unresolved = await tx.offlineRegisterLease.count({ where: { tenantId, deviceId: existing.id, reconciledAt: null } });
+          if (unresolved) throw conflict('Reconcile this device before changing its register or location');
+        }
+      }
+      const registerId = body.registerId ?? existing?.registerId ?? undefined;
+      if (registerId) {
+        const register = await tx.register.findFirst({ where: { id: registerId, tenantId, locationId: body.locationId, active: true } });
+        if (!register) throw notFound('Active register not found at the selected location');
+      }
+      return tx.device.upsert({ where: { tenantId_deviceKey: { tenantId, deviceKey: body.deviceKey } }, create: { tenantId, ...body }, update: { name: body.name, locationId: body.locationId, registerId, active: true } });
+    });
   });
 
   app.post('/v1/sync/bootstrap', { preHandler: requirePermission('sales.create') }, async request => {

@@ -786,7 +786,10 @@ async function reconcileOfflineRegister() {
     if(receipt.ok!==true||receipt.state!=="reconciled"||receipt.deviceId!==snapshot.device.id||
       receipt.registerSessionId!==snapshot.registerSessionId||receipt.catalogRevision!==snapshot.revision)
       throw Error("Reconciliation acknowledgement not verified. Queue remains frozen; retry.");
-    if(current())toast("Offline device reconciled. Other issued devices must also reconcile before register close.");
+    if(current()) {
+      await load();
+      if(current())toast("Offline device reconciled. Other issued devices must also reconcile before register close.");
+    }
   } finally {state.busy=false;if(current())render();}
 }
 function register() {
@@ -813,6 +816,8 @@ function register() {
       : !open
         ? `<div class="notice warn">Register is closed. Open it before taking payments.</div>`
         : `<div class="notice">${h(r.name)} is open · sales are recorded at ${h(r.location?.name)}</div>`) +
+    (open && Number.isSafeInteger(open._count?.offlineRegisterLeases) && open._count.offlineRegisterLeases > 0
+      ? `<div class="notice warn" role="status"><strong>${h(open._count.offlineRegisterLeases)} offline device obligation(s) remain.</strong> Each issued device must sync its cash sales and reconcile before this register can close. A lost device requires manual recovery; expiry alone does not prove an empty queue.</div>` : "") +
     registerCloseReconciliation(r) +
     (!state.demo && r ? `<div class="notice"><strong>Offline cash</strong> · ${state.offlineDevice?.snapshot && !state.offlineDevice.frozen && state.offlineDevice.snapshot.registerSessionId===currentRegister()?.sessions?.[0]?.id && new Date(state.offlineDevice.snapshot.expiresAt).getTime() > Date.now() ? "Catalogue ready until " + h(new Date(state.offlineDevice.snapshot.expiresAt).toLocaleString("en-LC")) : "Prepare a catalogue while online"} · ${h(state.pendingOffline.length)} sale(s) pending sync.<div class="actions"><button class="btn" data-action="prepare-offline" ${open ? "" : "disabled"}>Prepare offline cash</button><button class="btn" data-action="reconcile-offline" ${open && state.offlineDevice?.snapshot ? "" : "disabled"}>Reconcile this offline device</button><button class="btn" data-action="sync-offline" ${state.pendingOffline.length ? "" : "disabled"}>Sync pending sales</button></div>${state.pendingOffline.filter(row => row.conflict).map(row => `<p role="alert">Sale ${h(row.clientReference)} needs review: ${h(row.conflict)}</p>`).join("")}<small>Only cash received can be queued. Keep this tab open during an outage; pending sales are stored in this browser until accepted by the server. Do not clear site data before reconciliation.</small></div>` : "") +
     `<div class="register-layout"><section class="card"><div class="row"><h2>Catalogue</h2><span class="muted">${matching.length} items</span></div><input class="search" id="product-search" type="search" placeholder="Search name, SKU or barcode" aria-label="Search products" value="${h(state.search)}"><div class="product-grid">${

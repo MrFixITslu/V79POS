@@ -42,7 +42,8 @@ export async function registerRoutes(app: FastifyInstance) {
   app.get('/v1/registers', { preHandler: requirePermission('register.read') }, async request => ({
     registers: await prisma.register.findMany({
       where: { tenantId: request.auth.tenantId, active: true, ...(request.auth.allLocations ? {} : { locationId: { in: [...request.auth.locationIds] } }) },
-      include: { location: true, sessions: { where: { status: RegisterSessionStatus.OPEN }, take: 1 } },
+      include: { location: true, sessions: { where: { status: RegisterSessionStatus.OPEN }, take: 1,
+        include: { _count: { select: { offlineRegisterLeases: { where: { reconciledAt: null } } } } } } },
       orderBy: { name: 'asc' }
     })
   }));

@@ -13,6 +13,6 @@ CREATE TABLE "OfflineRegisterLease" (
   CONSTRAINT "OfflineRegisterLease_reconciliation_check" CHECK (("reconciledAt" IS NULL) = ("reconciledBy" IS NULL))
 );
 CREATE UNIQUE INDEX "OfflineRegisterLease_tenantId_catalogRevision_key" ON "OfflineRegisterLease"("tenantId","catalogRevision");
-CREATE INDEX "OfflineRegisterLease_tenantId_registerSessionId_reconciledAt_idx" ON "OfflineRegisterLease"("tenantId","registerSessionId","reconciledAt");
-CREATE INDEX "OfflineRegisterLease_tenantId_deviceId_reconciledAt_idx" ON "OfflineRegisterLease"("tenantId","deviceId","reconciledAt");
+CREATE INDEX "offline_lease_session_idx" ON "OfflineRegisterLease"("tenantId","registerSessionId","reconciledAt");
+CREATE INDEX "offline_lease_device_idx" ON "OfflineRegisterLease"("tenantId","deviceId","reconciledAt");
 CREATE UNIQUE INDEX "OfflineRegisterLease_one_active_device_session" ON "OfflineRegisterLease"("tenantId","registerSessionId","deviceId") WHERE "reconciledAt" IS NULL;
