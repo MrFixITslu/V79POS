@@ -643,7 +643,7 @@ async function prepareOfflineCash() {
 }
 function offlineEstimate() {
   const snapshot = state.offlineDevice?.snapshot;
-  if (!snapshot || state.offlineDevice.key !== deviceKey(state.tenant, state.selectedRegister) ||
+  if (!snapshot || !/^[a-f0-9]{64}$/.test(snapshot.catalogueProof || "") || state.offlineDevice.key !== deviceKey(state.tenant, state.selectedRegister) ||
       !(new Date(snapshot.expiresAt).getTime() > Date.now()))
     throw Error("Offline catalogue expired. Reconnect and prepare it again.");
   const lines = state.cart.map(item => {
@@ -673,7 +673,7 @@ async function saveOfflineCash(paid) {
   const body = {
     locationId: register.locationId, registerId: register.id,
     registerSessionId: register.sessions[0].id, deviceId: device.device.id,
-    clientReference: state.reference, offline: true, catalogRevision: device.revision,
+    clientReference: state.reference, offline: true, catalogRevision: device.revision, catalogueProof: device.catalogueProof,
     occurredAt, lines: estimate.lines.map(({ lineTotal, ...line }) => line),
     payments: [{ method: "CASH", amount: paid }]
   };

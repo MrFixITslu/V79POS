@@ -16,6 +16,7 @@ import { creditInternalTender, debitInternalTender, earnLoyalty } from '../value
 import { recordCommission, reverseCommissionForRefund } from '../team/commission.js';
 import { verifyCashierProof } from '../../lib/cashier-proof.js';
 import { offlineCashFingerprint, storedOfflineCashFingerprint } from './offlineCashReplay.js';
+import { verifyOfflineCatalogueProof } from '../../lib/offline-catalog-proof.js';
 
 const saleSchema = z.object({
   locationId: z.string().min(1),
@@ -25,6 +26,7 @@ const saleSchema = z.object({
   clientReference: z.string().min(8).max(200).optional(),
   offline: z.boolean().default(false),
   catalogRevision: z.coerce.number().int().positive().optional(),
+  catalogueProof: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   occurredAt: z.coerce.date().optional(),
   customerId: z.string().optional(),
   salespersonUserId: z.string().optional(),
@@ -121,6 +123,10 @@ export async function salesRoutes(app: FastifyInstance) {
         const device = await tx.device.findFirst({ where: { id: body.deviceId, tenantId: tenant.id, locationId: body.locationId, active: true } });
         if (!device) throw notFound('Registered offline device not found');
         if (body.registerId !== device.registerId) throw conflict('Offline sale register does not match registered device');
+        if (!body.registerId || !verifyOfflineCatalogueProof(body.catalogueProof, {
+          tenantId: tenant.id, deviceId: device.id, locationId: device.locationId,
+          registerId: body.registerId, revision: body.catalogRevision!
+        })) throw conflict('Offline catalogue was not issued to this registered device');
         offlineRevision = await tx.catalogRevision.findUnique({ where: { tenantId_revision: { tenantId: tenant.id, revision: body.catalogRevision! } } });
         if (!offlineRevision) throw conflict('Offline catalogue revision was not found');
         if (effectiveAt! < offlineRevision.createdAt || effectiveAt! > offlineRevision.expiresAt) throw conflict('Offline sale occurred outside the catalogue snapshot validity window');
