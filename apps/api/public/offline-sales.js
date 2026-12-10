@@ -32,6 +32,12 @@ export function deviceKey(tenantId, registerId) {
 export async function getDevice(tenantId, registerId) {
   return operation('devices', 'readonly', store => store.get(deviceKey(tenantId, registerId)));
 }
+function quantityUnits(value) {
+  const n=Number(value),units=Math.round(n*10000);
+  if(!Number.isFinite(n)||n<0||!Number.isSafeInteger(units)||Math.abs(n-units/10000)>1e-8)
+    throw Error('Invalid stock allocation precision.');
+  return units;
+}
 export async function saveDevice(record) {
   const db=await database();
   try {
@@ -41,8 +47,16 @@ export async function saveDevice(record) {
       req.onsuccess=()=>{
         const current=req.result, incoming=record.snapshot?.revision??0, present=current?.snapshot?.revision??0;
         // Do not replace a newer snapshot or thaw a frozen copy of the same one.
-        saved=current&&(current.deviceKey!==record.deviceKey||present>incoming)?current:
-          {...record,frozen:!!(current?.frozen&&present===incoming)};
+        if(current&&(current.deviceKey!==record.deviceKey||present>incoming))saved=current;
+        else {
+          // A bootstrap retry may never replenish a browser's spent allowance.
+          const incomingUnits=Object.fromEntries((record.snapshot?.remainingAllocations||[]).map(r=>[r.productVariantId,quantityUnits(r.quantity)]));
+          const previous=current?.remainingStockUnits;
+          const remainingStockUnits=present===incoming&&incoming>0
+            ? Object.fromEntries(Object.entries(incomingUnits).map(([id,n])=>[id,Math.min(n,previous?.[id]??0)]))
+            : incomingUnits;
+          saved={...record,remainingStockUnits,frozen:!!(current?.frozen&&present===incoming)};
+        }
         store.put(saved);
       };
       tx.oncomplete=()=>resolve(saved);tx.onerror=()=>reject(tx.error);tx.onabort=()=>reject(tx.error);
@@ -70,7 +84,7 @@ export async function queueCashSale(record) {
     return await new Promise((resolve,reject)=>{
       const tx=db.transaction(['devices','sales'],'readwrite'),devices=tx.objectStore('devices'),sales=tx.objectStore('sales');
       const req=devices.get(deviceKey(record.tenantId,b.registerId));
-      let failure;
+      let failure, updated;
       req.onsuccess=()=>{
         const device=req.result,snapshot=device?.snapshot;
         if(!snapshot||device.frozen||snapshot.device?.id!==b.deviceId||
@@ -78,9 +92,24 @@ export async function queueCashSale(record) {
           snapshot.catalogueProof!==b.catalogueProof||!(Date.parse(snapshot.expiresAt)>Date.now())){
           failure=Error('Offline catalogue changed or is frozen. Reconnect before accepting cash.');tx.abort();return;
         }
-        sales.add(record);
+        try {
+          const remaining={...(device.remainingStockUnits||{})};
+          for(const line of b.lines) {
+            const product=snapshot.products.find(p=>p.productVariantId===line.productVariantId);
+            if(!product||product.requiresExpiry||['SERIALIZED','LOT_TRACKED'].includes(product.productType))
+              throw Error('Item is not eligible for offline checkout.');
+            if(product.trackStock) {
+              const units=quantityUnits(line.quantity);
+              if(!units||units>(remaining[line.productVariantId]||0))
+                throw Error('Not enough stock allocated to this offline device. Do not accept additional cash.');
+              remaining[line.productVariantId]-=units;
+            }
+          }
+          updated={...device,remainingStockUnits:remaining};
+          devices.put(updated);sales.add(record);
+        }catch(error){failure=error;tx.abort();}
       };
-      tx.oncomplete=()=>resolve();tx.onerror=()=>reject(tx.error);tx.onabort=()=>reject(failure||tx.error||Error('Sale reference already queued or storage unavailable.'));
+      tx.oncomplete=()=>resolve(updated);tx.onerror=()=>reject(tx.error);tx.onabort=()=>reject(failure||tx.error||Error('Sale reference already queued or storage unavailable.'));
     });
   } finally {db.close();}
 }
@@ -204,7 +233,11 @@ export async function importCashRecovery(tenantId,userId,passphrase,fileText,sti
   try {
     if(!stillAuthorized()) throw Error('Workspace changed. Reopen recovery.');
     return await new Promise((resolve,reject)=>{
-      const tx=db.transaction('sales','readwrite'),store=tx.objectStore('sales');
+      const tx=db.transaction(['sales','devices'],'readwrite'),store=tx.objectStore('sales'),devices=tx.objectStore('devices');
+      for(const registerId of new Set(data.rows.map(row=>row.body.registerId))) {
+        const req=devices.get(deviceKey(tenantId,registerId));
+        req.onsuccess=()=>{if(req.result)devices.put({...req.result,frozen:true});};
+      }
       let added=0,existing=0;
       for(const row of data.rows) {
         const req=store.get(row.clientReference);

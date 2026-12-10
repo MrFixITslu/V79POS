@@ -635,7 +635,7 @@ function totals() {
     total: round(lines.reduce((a, x) => a + x.total, 0)),
   };
 }
-async function prepareOfflineCash() {
+async function prepareOfflineCash(allocations = []) {
   if (state.demo || !state.me || !can("sales.create")) throw Error("Connect an authorised POS workspace.");
   if (state.busy) return;
   const register = currentRegister();
@@ -663,14 +663,14 @@ async function prepareOfflineCash() {
     }
     if (!sameRegister()) return;
     const snapshot = await api("/v1/sync/bootstrap", {
-      method: "POST", body: JSON.stringify({ deviceKey: record.deviceKey })
+      method: "POST", body: JSON.stringify({ deviceKey: record.deviceKey, allocations })
     });
     if (snapshot.device.locationId !== register.locationId || snapshot.device.registerId !== register.id || snapshot.registerSessionId !== sessionId)
       throw Error("Registered offline device does not match this register session.");
     record = await saveDevice({...record,registered:true,snapshot});
     if (!sameRegister()) return;
     state.offlineDevice = record;
-    toast(record.frozen ? "Offline queue frozen; finish reconciliation before preparing again." : "Offline cash catalogue prepared");
+    toast(record.frozen ? "Offline queue frozen; finish reconciliation before preparing again." : snapshot.existingAllocation ? "Existing device allocation recovered; no additional stock reserved." : "Offline catalogue and stock allocation prepared");
   } finally {
     state.busy = false;
     if (sameRegister()) render();
@@ -686,6 +686,8 @@ function offlineEstimate() {
     if (!product) throw Error("A cart item is missing from the offline catalogue.");
     if (product.productType === "SERIALIZED" || product.productType === "LOT_TRACKED" || product.requiresExpiry)
       throw Error("Tracked serial and lot items require online checkout.");
+    if(product.trackStock && (!Number.isFinite(item.quantity) || Math.round(item.quantity*10000)>(state.offlineDevice.remainingStockUnits?.[item.id]||0)))
+      throw Error("Not enough stock allocated to this offline device. Do not accept additional cash.");
     const taxable = Number(product.sellPrice) * item.quantity;
     const tax = taxable * Math.max(0, Number(product.taxRate));
     if (!Number.isFinite(taxable + tax) || taxable < 0 || item.quantity <= 0)
@@ -713,9 +715,10 @@ async function saveOfflineCash(paid) {
     payments: [{ method: "CASH", amount: paid }]
   };
   const tenantId = state.tenant, userId = state.me.userId;
-  await queueCashSale({ tenantId, userId, clientReference: body.clientReference, occurredAt, body });
+  const updatedDevice=await queueCashSale({ tenantId, userId, clientReference: body.clientReference, occurredAt, body });
   const sameWorkspace = () => !state.demo && state.tenant === tenantId && state.me?.userId === userId;
   if (!sameWorkspace()) return;
+  if(currentRegister()?.id===body.registerId)state.offlineDevice=updatedDevice;
   // Queue persistence is the success boundary, even if a subsequent list refresh fails.
   if (state.reference === body.clientReference) {
     state.cart = [];
@@ -825,8 +828,9 @@ function register() {
         .map((v) => {
           const stock = balance(v.id, r?.locationId),
             available = Number(stock?.available || 0),
-            blocked = v.trackStock && available <= 0;
-          return `<button class="product" data-add="${h(v.id)}" ${blocked ? "disabled" : ""}><div><small>${h(v.sku)}</small><br><strong>${h(v.product.name)}</strong><br><small>${h(v.name)}</small></div><div class="row"><b>${cash(v.sellPrice)}</b><small>${v.trackStock ? (blocked ? "Out of stock" : `${h(available)} available`) : "Service"}</small></div></button>`;
+            offlineAvailable=state.offlineDevice?.frozen?0:Number(state.offlineDevice?.remainingStockUnits?.[v.id]||0)/10000,
+            blocked = v.trackStock && available <= 0 && offlineAvailable <= 0;
+          return `<button class="product" data-add="${h(v.id)}" ${blocked ? "disabled" : ""}><div><small>${h(v.sku)}</small><br><strong>${h(v.product.name)}</strong><br><small>${h(v.name)}</small></div><div class="row"><b>${cash(v.sellPrice)}</b><small> ${v.trackStock ? (blocked ? "Out of stock" : `${h(available)} shared available${offlineAvailable>0?" · "+h(offlineAvailable)+" offline reserved":""}`) : "Service"}</small></div></button>`;
         })
         .join("") || empty("No matching items. Add a product to begin.")
     }</div></section><aside class="card section cart"><div class="row"><h2>Current sale</h2><button class="btn" data-action="clear-cart" ${state.cart.length ? "" : "disabled"}>Clear</button></div>${
@@ -1638,6 +1642,14 @@ document.addEventListener("submit", async (event) => {
     const v = new FormData(form);
     return connect(String(v.get("token") || ""), String(v.get("tenant") || ""));
   }
+  if(form.id==="offline-allocation-form") {
+    if(state.busy)return;
+    const allocations=[...new FormData(form).entries()].filter(([name,value])=>name.startsWith("allocation:")&&Number(value)>0)
+      .map(([name,value])=>({productVariantId:name.slice(11),quantity:Number(value)}));
+    try {await prepareOfflineCash(allocations);document.querySelector("#dialog")?.remove();}
+    catch(error){toast(error.message,true);}
+    return;
+  }
   if (state.busy) return;
   state.busy = true;
   const button = form.querySelector("[type=submit]");
@@ -2346,10 +2358,22 @@ root.addEventListener("click", async (event) => {
     case "close-register":
       openModal(target.dataset.action);
       break;
-    case "prepare-offline":
-      try { await prepareOfflineCash(); }
-      catch (error) { toast(error.message, true); }
+    case "prepare-offline": {
+      if(state.demo||!state.me||!can("sales.create")||state.busy)break;
+      const register=currentRegister();
+      if(!register?.sessions?.[0])break;
+      if(!can("devices.manage")) {
+        try{await prepareOfflineCash();}catch(error){toast(error.message,true);}
+        break;
+      }
+      const term=state.search.trim().toLowerCase();
+      const eligible=variants().filter(v=>v.trackStock&&!v.requiresExpiry&&!["SERIALIZED","LOT_TRACKED"].includes(v.product.productType)&&
+        (!term||[v.product.name,v.name,v.sku].join(" ").toLowerCase().includes(term))).slice(0,100);
+      const inputs=eligible.map(v=>field("allocation:"+v.id,v.sku+" · "+v.product.name+" (available "+String(balance(v.id,register.locationId)?.available??0)+")","number","","min=0 max=1000000 step=0.0001")).join("");
+      modal("Allocate offline stock",'<div class="field wide notice">Enter only quantities physically set aside for this till. Other tills cannot sell this reserved stock. Existing active allocations are not increased; reconcile them before allocating again. Unlisted or blank quantities are not reserved. Search the catalogue first to narrow the first 100 eligible products.</div>'+inputs,
+        "offline-allocation-form","Prepare offline cash");
       break;
+    }
     case "reconcile-offline":
       try { await reconcileOfflineRegister(); }
       catch (error) { toast(error.message, true); }
