@@ -43,8 +43,9 @@ export async function saveDevice(record) {
   try {
     return await new Promise((resolve,reject)=>{
       const tx=db.transaction('devices','readwrite'),store=tx.objectStore('devices'),req=store.get(record.key);
-      let saved;
+      let saved,failure;
       req.onsuccess=()=>{
+        try {
         const current=req.result, incoming=record.snapshot?.revision??0, present=current?.snapshot?.revision??0;
         // Do not replace a newer snapshot or thaw a frozen copy of the same one.
         if(current&&(current.deviceKey!==record.deviceKey||present>incoming))saved=current;
@@ -58,8 +59,9 @@ export async function saveDevice(record) {
           saved={...record,remainingStockUnits,frozen:!!(current?.frozen&&present===incoming)};
         }
         store.put(saved);
+        }catch(error){failure=error;tx.abort();}
       };
-      tx.oncomplete=()=>resolve(saved);tx.onerror=()=>reject(tx.error);tx.onabort=()=>reject(tx.error);
+      tx.oncomplete=()=>resolve(saved);tx.onerror=()=>reject(tx.error);tx.onabort=()=>reject(failure||tx.error||Error('Invalid offline allocation.'));
     });
   } finally {db.close();}
 }

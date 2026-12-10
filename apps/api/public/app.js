@@ -670,11 +670,19 @@ async function prepareOfflineCash(allocations = []) {
     record = await saveDevice({...record,registered:true,snapshot});
     if (!sameRegister()) return;
     state.offlineDevice = record;
+    await load();
+    if(!sameRegister())return;
     toast(record.frozen ? "Offline queue frozen; finish reconciliation before preparing again." : snapshot.existingAllocation ? "Existing device allocation recovered; no additional stock reserved." : "Offline catalogue and stock allocation prepared");
   } finally {
     state.busy = false;
     if (sameRegister()) render();
   }
+}
+function offlineAvailableFor(id) {
+  const d=state.offlineDevice, snapshot=d?.snapshot;
+  return !d?.frozen && snapshot?.registerSessionId===currentRegister()?.sessions?.[0]?.id &&
+    d?.key===deviceKey(state.tenant,state.selectedRegister) && Date.parse(snapshot?.expiresAt)>Date.now()
+    ? Number(d.remainingStockUnits?.[id]||0)/10000 : 0;
 }
 function offlineEstimate() {
   const snapshot = state.offlineDevice?.snapshot;
@@ -828,7 +836,7 @@ function register() {
         .map((v) => {
           const stock = balance(v.id, r?.locationId),
             available = Number(stock?.available || 0),
-            offlineAvailable=state.offlineDevice?.frozen?0:Number(state.offlineDevice?.remainingStockUnits?.[v.id]||0)/10000,
+            offlineAvailable=offlineAvailableFor(v.id),
             blocked = v.trackStock && available <= 0 && offlineAvailable <= 0;
           return `<button class="product" data-add="${h(v.id)}" ${blocked ? "disabled" : ""}><div><small>${h(v.sku)}</small><br><strong>${h(v.product.name)}</strong><br><small>${h(v.name)}</small></div><div class="row"><b>${cash(v.sellPrice)}</b><small> ${v.trackStock ? (blocked ? "Out of stock" : `${h(available)} shared available${offlineAvailable>0?" · "+h(offlineAvailable)+" offline reserved":""}`) : "Service"}</small></div></button>`;
         })
@@ -1458,7 +1466,7 @@ function openModal(name) {
   if (name === "offline-checkout") {
     try {
       const estimate = offlineEstimate();
-      modal("Record offline cash", `<div class="field wide notice">Catalogue total ${cash(estimate.total)}. Confirm physical cash received. This sale stays pending until sync and may require stock reconciliation.</div>` +
+      modal("Record offline cash", `<div class="field wide notice">Catalogue total ${cash(estimate.total)}. Verify reserved quantities and physical stock before accepting cash. This sale stays pending until sync.</div>` +
         field("paid", "Cash received (XCD)", "number", estimate.total.toFixed(2),
           'required min="0.01" step="0.01"') +
         `<div class="field wide">Reference: ${h(state.reference)}</div>`,
@@ -2261,7 +2269,7 @@ root.addEventListener("click", async (event) => {
     const variant = variants().find((x) => x.id === id);
     if (
       variant?.trackStock &&
-      Number(balance(id, currentRegister()?.locationId)?.available || 0) <
+      Math.max(Number(balance(id, currentRegister()?.locationId)?.available || 0),offlineAvailableFor(id)) <
         (row?.quantity || 0) + 1
     )
       return toast("Not enough stock available", true);
@@ -2279,7 +2287,7 @@ root.addEventListener("click", async (event) => {
       const variant = variants().find((x) => x.id === id);
       if (
         variant?.trackStock &&
-        Number(balance(id, currentRegister()?.locationId)?.available || 0) <
+        Math.max(Number(balance(id, currentRegister()?.locationId)?.available || 0),offlineAvailableFor(id)) <
           row.quantity + 1
       )
         return toast("Not enough stock available", true);
