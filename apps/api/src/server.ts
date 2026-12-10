@@ -130,7 +130,7 @@ app.post('/auth/launch', async (request, reply) => {
       signal: AbortSignal.timeout(5000)
     });
     if (!response.ok) return reply.code(response.status === 401 || response.status === 403 ? response.status : 502).send({ error: 'Hub launch was denied or expired. Open POS from Hub again.' });
-    const launch = await response.json() as { token?: string; tenantId?: string };
+    const launch = await response.json() as { token?: string; tenantId?: string; recordId?: string };
     if (!launch.token || !launch.tenantId) return reply.code(502).send({ error: 'Hub returned an invalid POS launch' });
     const verified = await verifyHubAccessToken(launch.token);
     if (verified.payload.tenant_id !== launch.tenantId || !verified.payload.sub) return reply.code(502).send({ error: 'Hub POS identity mismatch' });
@@ -138,7 +138,8 @@ app.post('/auth/launch', async (request, reply) => {
     const session = await issuePosSession(verified.payload.sub, launch.tenantId,verified.payload.hub_session_id);
     reply.header('set-cookie', sessionCookie(session, posSessionMaxAge));
     reply.header('cache-control', 'no-store');
-    return { connected: true, expiresIn: posSessionMaxAge };
+    return { connected: true, expiresIn: posSessionMaxAge,
+      ...(verified.payload.hub_session_id && typeof launch.recordId==='string' && /^(product|sale):[A-Za-z0-9_-]{1,128}$/.test(launch.recordId)?{recordId:launch.recordId}:{}) };
   } catch (error) {
     request.log.warn({ err: error }, 'POS launch exchange failed');
     return reply.code(503).send({ error: 'Hub launch is unavailable. Try again from Hub.' });

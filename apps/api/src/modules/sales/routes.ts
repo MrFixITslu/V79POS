@@ -52,12 +52,13 @@ const saleSchema = z.object({
 
 export async function salesRoutes(app: FastifyInstance) {
   app.get('/v1/sales', { preHandler: requirePermission('sales.read') }, async request => {
-    const query = z.object({ locationId: z.string().optional(), limit: z.coerce.number().int().min(1).max(200).default(50) }).parse(request.query);
+    const query = z.object({ locationId: z.string().optional(), recordId:z.string().regex(/^[A-Za-z0-9_-]{1,128}$/).optional(), limit: z.coerce.number().int().min(1).max(200).default(50) }).parse(request.query);
     if (query.locationId) assertLocationAccess(request, query.locationId);
     const allowedLocations = request.auth.allLocations ? undefined : [...request.auth.locationIds];
     const sales = await prisma.sale.findMany({
       where: {
         tenantId: request.auth.tenantId,
+        ...(query.recordId?{id:query.recordId}:{}),
         ...(query.locationId ? { locationId: query.locationId } : allowedLocations ? { locationId: { in: allowedLocations } } : {})
       },
       include: {

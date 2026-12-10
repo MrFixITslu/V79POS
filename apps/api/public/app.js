@@ -48,6 +48,8 @@ const state = {
   tenant: "",
   me: null,
   page: "overview",
+  recordHint: null,
+  recordSales: [],
   data: {},
   cart: [],
   reference: key(),
@@ -78,6 +80,7 @@ function clearWorkspaceData() {
   workspaceGeneration++;
   state.token = ""; state.tenant = ""; state.me = null; state.demo = false;
   state.data = {}; state.loadErrors = {}; state.cart = []; state.reference = key();
+  state.recordHint=null;state.recordSales=[];state.page="overview";state.search="";
   state.lastRegisterClose = null; state.selectedRegister = ""; state.offlineDevice = null;
   state.pendingOffline = []; state.offlineStorageAvailable = false;
   document.querySelector("#dialog")?.remove();
@@ -379,6 +382,14 @@ async function load() {
     state.offlineStorageAvailable = false;
     toast("Offline queue storage is unavailable on this browser.", true);
   }
+  const hint=state.recordHint;
+  if(hint?.type==="sale"&&can("sales.read")){
+    try{
+      const result=await api("/v1/sales?limit=1&recordId="+encodeURIComponent(hint.id));
+      if(current()&&state.recordHint===hint)state.recordSales=normalizeLoadedData("sales",result).filter(row=>row.id===hint.id);
+    }catch{if(current()&&state.recordHint===hint)state.recordSales=[];}
+  }
+  if (!current()) return;
   if (!can("register.read") || state.loadErrors.registers) state.lastRegisterClose = null;
   // Reopen an existing close receipt after refresh without creating a new sale
   // or closing another register session. Server authorization still applies.
@@ -856,7 +867,8 @@ function register() {
 function products() {
   if (!can("catalogue.read"))
     return header("Products", "Your catalogue") + needs("catalogue.read");
-  const rows = variants().map(
+  const focused=state.recordHint?.type==="product";
+  const rows = variants().filter(v=>!focused||v.id===state.recordHint.id).map(
     (v) =>
       `<tr><td><strong>${h(v.product.name)}</strong><small>${h(v.name)}</small></td><td>${h(v.sku)}</td><td>${h(v.product.category || "—")}</td><td>${cash(v.sellPrice)}</td><td>${v.trackStock ? "Tracked" : "Service"}</td></tr>`,
   );
@@ -868,7 +880,8 @@ function products() {
         ? `<button class="btn primary" data-modal="product">+ Add product</button>`
         : "",
     ) +
-    `<section class="card section">${rows.length ? table(["Product", "SKU", "Category", "Price", "Stock"], rows) : empty("No products yet. Add your first product to start selling.")}</section>`
+    (focused?'<div class="notice">Selected catalogue record. <button class="btn compact" data-page="products">Show all products</button></div>':"")+
+    `<section class="card section">${rows.length ? table(["Product", "SKU", "Category", "Price", "Stock"], rows) : empty(focused?"Requested product is unavailable.":"No products yet. Add your first product to start selling.")}</section>`
   );
 }
 function inventory() {
@@ -989,9 +1002,10 @@ function customers() {
 function sales() {
   if (!can("sales.read"))
     return header("Sales", "Transaction history") + needs("sales.read");
-  const rows = (state.data.sales || []).map(
+  const focused=state.recordHint?.type==="sale";
+  const rows = (focused?state.recordSales:(state.data.sales||[])).map(
     (x) =>
-      `<tr><td><strong>${h(x.number)}</strong><small>${h(date(x.createdAt))}</small></td><td>${h(x.customer?.name || "Walk-in")}</td><td>${h(x.payments?.map((p) => p.method.replaceAll("_", " ")).join(", ") || "—")}</td><td>${badge(x.status)}</td><td><strong>${cash(x.total)}</strong></td><td>${can("sales.refund") && ["COMPLETED","PARTIALLY_REFUNDED"].includes(x.status) ? `<button class="btn compact" data-return="${h(x.id)}">Return / refund</button>` : ""}</td></tr>`,
+      `<tr><td><strong>${h(x.number)}</strong><small>${h(date(x.createdAt))}</small></td><td>${h(x.customer?.name || "Walk-in")}</td><td>${h(x.payments?.map((p) => p.method.replaceAll("_", " ")).join(", ") || "—")}</td><td>${badge(x.status)}</td><td><strong>${cash(x.total)}</strong></td><td> ${!focused && can("sales.refund") && ["COMPLETED","PARTIALLY_REFUNDED"].includes(x.status) ? `<button class="btn compact" data-return="${h(x.id)}">Return / refund</button>` : ""}</td></tr>`,
   );
   return (
     header(
@@ -999,7 +1013,8 @@ function sales() {
       "Recent transactions and payment methods",
       `<button class="btn primary" data-page="register">+ New sale</button>`,
     ) +
-    `<section class="card section">${rows.length ? table(["Sale", "Customer", "Payment", "Status", "Total", "Actions"], rows) : empty("No sales to display.")}</section>`
+    (focused?'<div class="notice">Selected sale (read-only). <button class="btn compact" data-page="sales">Show recent sales</button></div>':"")+
+    `<section class="card section">${rows.length ? table(["Sale", "Customer", "Payment", "Status", "Total", "Actions"], rows) : empty(focused?"Requested sale is unavailable.":"No sales to display.")}</section>`
   );
 }
 function orders() {
@@ -1621,15 +1636,21 @@ window.addEventListener("message", (event) => {
 if (window.opener)
   window.opener.postMessage({ type: "v79-pos-ready" }, hubOrigin);
 const params = new URLSearchParams(location.hash.replace(/^#/, ""));
-async function connectCookie() {
+async function connectCookie(recordId) {
   clearWorkspaceData();
   const generation=workspaceGeneration;
   const me=await api('/v1/me');
   if(generation!==workspaceGeneration)return;
   state.me=me;
   state.tenant = state.me.tenantId;
+  if(typeof recordId==="string"&&/^(product|sale):[A-Za-z0-9_-]{1,128}$/.test(recordId)){
+    const [type,id]=recordId.split(":");
+    if(can(type==="product"?"catalogue.read":"sales.read")){
+      state.recordHint={type,id};state.page=type==="product"?"products":"sales";
+    }
+  }
   await load();
-  render();
+  if(generation===workspaceGeneration)render();
 }
 if (params.has('ticket')) {
   const ticket = params.get('ticket');
@@ -1637,7 +1658,7 @@ if (params.has('ticket')) {
   history.replaceState(history.state, "", location.pathname + location.search);
   renderConnecting("Verifying your secure Hub launch…");
   fetch('/auth/launch', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ticket }), cache: 'no-store' })
-    .then(async response => { if (!response.ok) throw Error((await response.json().catch(() => ({}))).error || 'Hub launch failed'); return connectCookie(); })
+    .then(async response => { if (!response.ok) throw Error((await response.json().catch(() => ({}))).error || 'Hub launch failed'); const result=await response.json();return connectCookie(result.recordId); })
     .catch(() => { renderHubReconnect(); toast("Open POS from your Hub workspace again.", true); });
 } else {
   renderConnecting("Checking your Hub workspace session…");
@@ -2145,6 +2166,7 @@ root.addEventListener("click", async (event) => {
   if (target.dataset.page) {
     if (!Object.hasOwn(pagePermissions, target.dataset.page) || !can(pagePermissions[target.dataset.page])) return;
     state.page = target.dataset.page;
+    state.recordHint=null;state.recordSales=[];
     state.search = "";
     render();
     if (state.page === "reports" && !state.demo) await loadTrends();
