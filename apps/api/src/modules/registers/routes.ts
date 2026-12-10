@@ -96,6 +96,8 @@ export async function registerRoutes(app: FastifyInstance) {
       const session = await tx.registerSession.findFirst({ where: { id, tenantId: request.auth.tenantId, status: RegisterSessionStatus.OPEN } });
       if (!session) throw notFound('Open register session not found');
       assertLocationAccess(request, session.locationId);
+      const unresolved = await tx.offlineRegisterLease.count({ where: { tenantId: request.auth.tenantId, registerSessionId: id, reconciledAt: null } });
+      if (unresolved) throw conflict('Reconcile all issued offline devices before closing this register');
       const expected = await expectedCash(tx, id);
       const variance = D(body.closingCash).minus(expected);
       const closed = await tx.registerSession.update({ where: { id }, data: {

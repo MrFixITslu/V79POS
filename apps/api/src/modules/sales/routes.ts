@@ -129,6 +129,9 @@ export async function salesRoutes(app: FastifyInstance) {
         })) throw conflict('Offline catalogue was not issued to this registered device');
         offlineRevision = await tx.catalogRevision.findUnique({ where: { tenantId_revision: { tenantId: tenant.id, revision: body.catalogRevision! } } });
         if (!offlineRevision) throw conflict('Offline catalogue revision was not found');
+        const lease = await tx.offlineRegisterLease.findUnique({ where: { tenantId_catalogRevision: { tenantId: tenant.id, catalogRevision: body.catalogRevision! } } });
+        if (!lease || lease.deviceId !== device.id || lease.registerSessionId !== body.registerSessionId || lease.reconciledAt)
+          throw conflict('Offline register obligation is missing, mismatched or already reconciled; retain cash receipt for review');
         if (effectiveAt! < offlineRevision.createdAt || effectiveAt! > offlineRevision.expiresAt) throw conflict('Offline sale occurred outside the catalogue snapshot validity window');
         await tx.device.update({ where: { id: device.id }, data: { lastSeenAt: new Date() } });
       }
@@ -138,7 +141,7 @@ export async function salesRoutes(app: FastifyInstance) {
         if (!register) throw notFound('Register not found at this location');
         if (body.offline && body.registerSessionId) {
           registerSession = await tx.registerSession.findFirst({
-            where: { id: body.registerSessionId, registerId: body.registerId, tenantId: tenant.id, openedAt: { lte: effectiveAt! }, OR: [{ closedAt: null }, { closedAt: { gte: effectiveAt! } }] },
+            where: { id: body.registerSessionId, registerId: body.registerId, tenantId: tenant.id, status: 'OPEN', openedAt: { lte: effectiveAt! } },
             select: { id: true }
           });
         } else {
