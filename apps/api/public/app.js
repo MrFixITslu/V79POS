@@ -298,7 +298,8 @@ function registerCloseReconciliation(register) {
     <div class="row"><span>Expected cash</span><strong>${cash(result.expectedCash)}</strong></div>
     <div class="row"><span>Counted cash</span><strong>${cash(result.closingCash)}</strong></div>
     <div class="row"><span>Variance</span><strong>${cash(result.cashVariance)}</strong></div>
-    <p class="footnote">Variance is counted cash minus expected cash. These amounts are from the closed register session.</p>
+    <p class="footnote">Variance is counted cash minus expected cash. These are the original close figures.</p>
+    ${result.reconciliation && Number(result.reconciliation.lateOfflineSaleCount) > 0 ? `<div class="notice warn" role="status"><strong>${h(result.reconciliation.lateOfflineSaleCount)} offline sale(s) recorded after closure</strong><div>Current ledger expected cash: ${cash(result.reconciliation.currentExpectedCash)}</div><div>Current variance: ${cash(result.reconciliation.currentCashVariance)}</div><small>Review the cash reconciliation. Original close figures have not been overwritten.</small></div>` : ""}
   </section>`;
 }
 async function load() {
@@ -358,16 +359,25 @@ async function load() {
   // Reopen an existing close receipt after refresh without creating a new sale
   // or closing another register session. Server authorization still applies.
   const register = currentRegister();
-  if (can("register.read") && register && !register.sessions?.[0] &&
-      state.lastRegisterClose?.registerId !== register.id) {
+  if (can("register.read") && register && !register.sessions?.[0]) {
+    const tenantId = state.tenant, userId = state.me?.userId;
     const sale = (state.data.sales || []).find(row =>
       row.registerId === register.id && row.registerSessionId);
-    if (sale && !state.loadErrors.sales && !state.loadErrors.registers) {
+    const sessionId = state.lastRegisterClose?.registerId === register.id
+      ? state.lastRegisterClose.id : sale?.registerSessionId;
+    if (sessionId && !state.loadErrors.registers) {
       try {
-        const receipt = await api(`/v1/register-sessions/${encodeURIComponent(sale.registerSessionId)}/reconciliation`);
-        if (receipt.session?.status === "CLOSED" && receipt.session.registerId === register.id)
-          state.lastRegisterClose = receipt.session;
-      } catch (error) { if (state.me) toast("Register reconciliation is unavailable. Please refresh.", true); }
+        const receipt = await api(`/v1/register-sessions/${encodeURIComponent(sessionId)}/reconciliation`);
+        if (state.tenant === tenantId && state.me?.userId === userId && currentRegister()?.id === register.id &&
+            receipt.session?.status === "CLOSED" && receipt.session.registerId === register.id)
+          state.lastRegisterClose = { ...receipt.session, reconciliation: receipt.reconciliation };
+      } catch (error) {
+        if (state.tenant === tenantId && state.me?.userId === userId) {
+          if (state.lastRegisterClose?.id === sessionId)
+            state.lastRegisterClose = { ...state.lastRegisterClose, reconciliation: null };
+          toast("Register reconciliation is unavailable. Please refresh.", true);
+        }
+      }
     }
   }
 }
@@ -715,6 +725,8 @@ async function syncOfflineCash() {
     const pending = await pendingSales(tenantId, userId);
     if (!sameWorkspace()) return;
     state.pendingOffline = pending;
+    if (synced) await load();
+    if (!sameWorkspace()) return;
     toast(`${synced} sale(s) synced; ${pending.length} pending`,
       pending.some(row => row.conflict));
   } finally {
