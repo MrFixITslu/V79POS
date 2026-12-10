@@ -15,6 +15,7 @@ import { resolvePromotions, resolveUnitPrices, promotionDiscount } from '../pric
 import { creditInternalTender, debitInternalTender, earnLoyalty } from '../value/service.js';
 import { recordCommission, reverseCommissionForRefund } from '../team/commission.js';
 import { verifyCashierProof } from '../../lib/cashier-proof.js';
+import { offlineCashFingerprint, storedOfflineCashFingerprint } from './offlineCashReplay.js';
 
 const saleSchema = z.object({
   locationId: z.string().min(1),
@@ -80,29 +81,32 @@ export async function salesRoutes(app: FastifyInstance) {
       throw conflict('This role cannot apply line discounts');
     }
 
+    // The browser cash contract is deliberately narrow; unsupported tender, allocation
+    // and attribution must use an online checkout rather than a partial replay.
+    if (body.offline && (!body.deviceId || !body.registerId || !body.registerSessionId ||
+        !body.clientReference || !body.catalogRevision || !body.occurredAt ||
+        body.customerId !== undefined || body.salespersonUserId !== undefined || body.salespersonProof !== undefined ||
+        body.promotionCode !== undefined || body.payments.length !== 1 ||
+        body.payments.some(p => p.method !== 'CASH' || p.provider !== undefined || p.providerRef !== undefined ||
+          p.paymentIntentId !== undefined || p.accountCode !== undefined) ||
+        body.lines.some(l => l.discount !== 0 || l.lotAllocations.length || l.serialNumberIds.length) ||
+        new Set(body.lines.map(l => l.productVariantId)).size !== body.lines.length)) {
+      throw conflict('Offline checkout requires one cash payment, an exact device and register session, and standard catalogue items');
+    }
+    const fingerprint = body.offline ? offlineCashFingerprint(request.auth.tenantId, request.auth.userId, body) : null;
     return serializable(async tx => {
       const tenant = await tx.tenant.findUnique({ where: { id: request.auth.tenantId } });
       if (!tenant?.active) throw notFound('Tenant not found');
-      if (body.offline && body.payments.some(payment => payment.method !== 'CASH')) {
-        throw conflict('Offline sales may only record cash received; external payments require online confirmation');
-      }
       if (body.clientReference) {
         const existingSale = await tx.sale.findUnique({ where: { tenantId_clientReference: { tenantId: tenant.id, clientReference: body.clientReference } }, include: { lines: true, payments: true } });
         if (existingSale) {
           if (body.offline || existingSale.offline) {
-            const sortedLines = (lines: { productVariantId: string; quantity: number }[]) =>
-              lines.map(line => `${line.productVariantId}:${line.quantity}`).sort().join('|');
-            const sameLines = sortedLines(existingSale.lines.map(line => ({
-              productVariantId: line.productVariantId, quantity: line.quantity.toNumber()
-            }))) === sortedLines(body.lines);
-            const samePayments = existingSale.payments.length === body.payments.length &&
-              existingSale.payments[0]?.method === 'CASH' && body.payments[0]?.method === 'CASH' &&
-              existingSale.payments[0].amount.toNumber() === body.payments[0].amount;
-            if (existingSale.locationId !== body.locationId || existingSale.registerId !== (body.registerId ?? null) ||
-                existingSale.deviceId !== (body.deviceId ?? null) || existingSale.customerId !== (body.customerId ?? null) ||
-                existingSale.offline !== body.offline || existingSale.completedAt?.getTime() !== body.occurredAt?.getTime() ||
-                !sameLines || !samePayments) {
-              throw conflict('Sale reference is already used for a different sale');
+            // Old receipts without a persisted fingerprint cannot prove exact replay.
+            // Keep them intact and route ambiguous retries to manual reconciliation.
+            if (!fingerprint || !existingSale.offline ||
+                existingSale.createdBy !== request.auth.userId ||
+                storedOfflineCashFingerprint(existingSale.payments[0]?.metadata) !== fingerprint) {
+              throw conflict('Sale reference already exists; exact offline replay could not be verified');
             }
           }
           return existingSale;
@@ -116,7 +120,7 @@ export async function salesRoutes(app: FastifyInstance) {
         if (!tenant.offlineSalesEnabled) throw conflict('Offline sales are disabled for this tenant');
         const device = await tx.device.findFirst({ where: { id: body.deviceId, tenantId: tenant.id, locationId: body.locationId, active: true } });
         if (!device) throw notFound('Registered offline device not found');
-        if (body.registerId && device.registerId && body.registerId !== device.registerId) throw conflict('Offline sale register does not match registered device');
+        if (body.registerId !== device.registerId) throw conflict('Offline sale register does not match registered device');
         offlineRevision = await tx.catalogRevision.findUnique({ where: { tenantId_revision: { tenantId: tenant.id, revision: body.catalogRevision! } } });
         if (!offlineRevision) throw conflict('Offline catalogue revision was not found');
         if (effectiveAt! < offlineRevision.createdAt || effectiveAt! > offlineRevision.expiresAt) throw conflict('Offline sale occurred outside the catalogue snapshot validity window');
@@ -175,6 +179,9 @@ export async function salesRoutes(app: FastifyInstance) {
       const lotMap = new Map(lotRows.map(r => [r.id, r]));
       for (const input of body.lines) {
         const variant = byId.get(input.productVariantId)!;
+        if (body.offline && (variant.product.productType === 'SERIALIZED' ||
+            variant.product.productType === 'LOT_TRACKED' || variant.requiresExpiry))
+          throw conflict('Tracked serial and lot items require online checkout');
         if (variant.product.productType === 'SERIALIZED') {
           if (!Number.isInteger(input.quantity) || input.serialNumberIds.length !== input.quantity) throw conflict('Serialized sales require one serial number per unit');
           for (const serialId of input.serialNumberIds) { const serial=serialMap.get(serialId); if (!serial || serial.productVariantId !== variant.id) throw conflict('Serial number is not available for this product/location'); }
@@ -338,7 +345,7 @@ export async function salesRoutes(app: FastifyInstance) {
         if (verifiedIntent?.providerRef) providerRef = verifiedIntent.providerRef;
         const recordedPayment = await tx.payment.create({ data: {
           tenantId: tenant.id, saleId: sale.id, method: PaymentMethod[payment.method], status: PaymentStatus.COMPLETED,
-          amount: payment.amount, registerSessionId: registerSession?.id, provider: payment.provider ?? (['STORE_CREDIT','GIFT_CARD','LOYALTY_POINTS'].includes(payment.method) ? 'V79_INTERNAL' : undefined), providerRef
+          amount: payment.amount, registerSessionId: registerSession?.id, ...(fingerprint ? { metadata: { offlineCashFingerprintV1: fingerprint } } : {}), provider: payment.provider ?? (['STORE_CREDIT','GIFT_CARD','LOYALTY_POINTS'].includes(payment.method) ? 'V79_INTERNAL' : undefined), providerRef
         }});
         if (verifiedIntent) await tx.paymentIntent.update({ where: { id: verifiedIntent.id }, data: { paymentId: recordedPayment.id, saleId: sale.id } });
         payments.push(recordedPayment);
