@@ -659,28 +659,40 @@ async function saveOfflineCash(paid) {
 }
 async function syncOfflineCash() {
   if (state.demo || !state.me || !can("sales.create")) throw Error("Reconnect to your authorised POS workspace.");
-  const userId = state.me.userId;
-  const rows = await pendingSales(state.tenant, userId);
-  let synced = 0;
-  for (const row of rows) {
-    if (row.conflict) continue;
-    try {
-      const receipt = await api("/v1/sales", { method: "POST", body: JSON.stringify(row.body) });
-      if (receipt.clientReference !== row.clientReference || receipt.tenantId !== state.tenant)
-        throw Object.assign(Error("Sync acknowledgement did not match the queued sale."), { status: 409 });
-      await removeSale(row.clientReference);
-      synced++;
-    } catch (error) {
-      // A server rejection needs an operator decision; a network failure remains retryable.
-      if ([400, 409, 422].includes(error.status))
-        await markConflict(row, error.message);
-      break;
+  if (state.busy) return;
+  const tenantId = state.tenant, userId = state.me.userId;
+  const sameWorkspace = () => !state.demo && state.tenant === tenantId && state.me?.userId === userId && can("sales.create");
+  state.busy = true;
+  try {
+    const rows = await pendingSales(tenantId, userId);
+    let synced = 0;
+    for (const row of rows) {
+      if (!sameWorkspace()) return;
+      if (row.conflict) continue;
+      try {
+        const receipt = await api("/v1/sales", { method: "POST", body: JSON.stringify(row.body) });
+        if (receipt.clientReference !== row.clientReference || receipt.tenantId !== tenantId ||
+            receipt.registerId !== row.body.registerId || receipt.registerSessionId !== row.body.registerSessionId ||
+            receipt.deviceId !== row.body.deviceId || receipt.offline !== true || !receipt.id)
+          throw Object.assign(Error("Sync acknowledgement did not match the queued sale."), { status: 409 });
+        await removeSale(row.clientReference);
+        synced++;
+      } catch (error) {
+        // A server rejection needs an operator decision; a network failure remains retryable.
+        if ([400, 409, 422].includes(error.status))
+          await markConflict(row, error.message);
+        break;
+      }
     }
+    const pending = await pendingSales(tenantId, userId);
+    if (!sameWorkspace()) return;
+    state.pendingOffline = pending;
+    toast(`${synced} sale(s) synced; ${pending.length} pending`,
+      pending.some(row => row.conflict));
+  } finally {
+    state.busy = false;
+    if (sameWorkspace()) render();
   }
-  state.pendingOffline = await pendingSales(state.tenant, userId);
-  render();
-  toast(`${synced} sale(s) synced; ${state.pendingOffline.length} pending`,
-    state.pendingOffline.some(row => row.conflict));
 }
 function register() {
   if (!can("sales.create"))
@@ -2159,6 +2171,8 @@ root.addEventListener("click", async (event) => {
       state.data = {};
       state.loadErrors = {};
       state.lastRegisterClose = null;
+      state.offlineDevice = null;
+      state.pendingOffline = [];
       renderUnauthenticated();
       break;
     case "refresh":

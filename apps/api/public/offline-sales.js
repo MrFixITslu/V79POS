@@ -52,7 +52,25 @@ export async function hasPendingRegisterSales(tenantId, registerId) {
   return all.some(row => row.tenantId === tenantId && row.body?.registerId === registerId);
 }
 export async function markConflict(record, message) {
-  return operation('sales', 'readwrite', store => store.put({ ...record, conflict: message }));
+  const db = await database();
+  try {
+    return await new Promise((resolve, reject) => {
+      const tx = db.transaction('sales', 'readwrite');
+      const store = tx.objectStore('sales');
+      const request = store.get(record.clientReference);
+      request.onsuccess = () => {
+        const current = request.result;
+        // Another tab may already have reconciled this sale; never recreate it.
+        if (current && current.tenantId === record.tenantId && current.userId === record.userId)
+          store.put({ ...current, conflict: message });
+      };
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error);
+    });
+  } finally {
+    db.close();
+  }
 }
 export async function removeSale(clientReference) {
   return operation('sales', 'readwrite', store => store.delete(clientReference));
