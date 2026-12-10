@@ -65,6 +65,8 @@ for (const [route, filename, mime] of [
   ['/cold/cash.js', 'cold-register.js', 'text/javascript; charset=utf-8'],
   ['/cold/cash.css', 'cold-register.css', 'text/css; charset=utf-8'],
   ['/cold/sw.js', 'cold-register-sw.js', 'text/javascript; charset=utf-8'],
+  ['/recovery-manager', 'recovery-manager.html', 'text/html; charset=utf-8'],
+  ['/recovery-manager.js', 'recovery-manager.js', 'text/javascript; charset=utf-8'],
   ['/technician', 'technician.html', 'text/html; charset=utf-8'],
   ['/technician.js', 'technician.js', 'text/javascript; charset=utf-8'],
   ['/technician.css', 'technician.css', 'text/css; charset=utf-8'],

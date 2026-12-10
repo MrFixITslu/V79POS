@@ -20,7 +20,8 @@ export async function teamRoutes(app: FastifyInstance) {
     permissions: [...request.auth.permissions],
     locationIds: [...request.auth.locationIds],
     allLocations: request.auth.allLocations,
-    coldRestartEnabled:config.V79_POS_COLD_RESTART_ENABLED==='1'
+    coldRestartEnabled:config.V79_POS_COLD_RESTART_ENABLED==='1',
+    lostDeviceRecoveryEnabled:config.V79_POS_LOST_DEVICE_RECOVERY_ENABLED==='1'
   }));
 
   app.get('/v1/team', { preHandler: requirePermission('team.read') }, async request => {
