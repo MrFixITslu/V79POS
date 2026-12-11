@@ -1,3 +1,4 @@
+import {captureRetailSale} from '../../lib/retail-integration.js';
 import type { FastifyInstance } from 'fastify';
 import { CommerceOrderStatus, CommerceOrderType, InventoryMovementType, PaymentMethod, PaymentStatus, Prisma, SaleStatus } from '@prisma/client';
 import { calculateSale } from '@v79/commerce-domain';
@@ -105,6 +106,7 @@ export async function orderRoutes(app: FastifyInstance) {
       await tx.payment.updateMany({where:{commerceOrderId:order.id},data:{saleId:sale.id,commerceOrderId:null}});
       await tx.commerceOrder.update({where:{id},data:{status:CommerceOrderStatus.COMPLETED,completedAt:new Date()}});
       await emitEvent(tx,{tenantId:order.tenantId,eventType:'order.completed',aggregateType:'CommerceOrder',aggregateId:order.id,payload:{orderNumber:order.number,saleId:sale.id,saleNumber:sale.number,total:order.total.toString()}});
+      await captureRetailSale(tx,order.tenantId,sale.id);
       return sale;
     });
   });

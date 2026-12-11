@@ -1,3 +1,4 @@
+import {captureRetailSale,captureRetailRefund} from '../../lib/retail-integration.js';
 import type { FastifyInstance } from 'fastify';
 import { InventoryMovementType, PaymentMethod, PaymentStatus, Prisma, SaleStatus } from '@prisma/client';
 import { calculateSale } from '@v79/commerce-domain';
@@ -416,6 +417,7 @@ export async function salesRoutes(app: FastifyInstance) {
         after: { number: sale.number, total: totals.total, payments: payments.length }
       });
 
+      await captureRetailSale(tx,tenant.id,sale.id);
       return { ...sale, lines: createdLines, payments };
     });
   });
@@ -440,6 +442,7 @@ export async function salesRoutes(app: FastifyInstance) {
       });
       if (!sale) throw notFound('Completed sale not found');
       assertLocationAccess(request, sale.locationId);
+      if(new Set(body.lines.map(line=>line.saleLineId)).size!==body.lines.length)throw conflict('Return lines must be unique');
       const lineMap = new Map(sale.lines.map(line => [line.id, line]));
       const prepared = [];
       let refundTotal = new Prisma.Decimal(0);
@@ -573,6 +576,7 @@ export async function salesRoutes(app: FastifyInstance) {
         resourceId: saleReturn.id,
         after: { saleId: sale.id, total: refundTotal.toString(), reason: body.reason }
       });
+      await captureRetailRefund(tx,request.auth.tenantId,saleReturn.id);
       return tx.saleReturn.findUnique({ where: { id: saleReturn.id }, include: { lines: true, refunds: true } });
     });
   });
