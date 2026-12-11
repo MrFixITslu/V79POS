@@ -10,7 +10,9 @@ if (process.env.V79_POS_ORG_SYNC_QA !== '1' ||
     url.hostname !== '127.0.0.1' || url.pathname !== '/hubqa') {
   throw new Error('POS integration tests require an isolated localhost hubqa database.');
 }
-if ((process.env.V79_PLATFORM_SHARED_SECRET || '').length < 32) {
+if ((process.env.V79_ORG_NAME_POS_SECRET || '').length < 32 ||
+    process.env.V79_ORG_NAME_POS_SECRET === process.env.V79_PLATFORM_SHARED_SECRET ||
+    process.env.V79_ORG_NAME_POS_SECRET === process.env.V79_POS_PLATFORM_SHARED_SECRET) {
   throw new Error('A dedicated 32+ character QA signing key is required.');
 }
 
@@ -50,7 +52,7 @@ async function state(id: string) {
 function signedHeaders(body: string, serviceId = 'v79-hub') {
   const timestamp = String(Date.now());
   const digest = createHash('sha256').update(body).digest('hex');
-  const signature = createHmac('sha256', process.env.V79_PLATFORM_SHARED_SECRET!)
+  const signature = createHmac('sha256', process.env.V79_ORG_NAME_POS_SECRET!)
     .update(`POST\n${endpoint}\n${timestamp}\n${digest}`).digest('hex');
   return {
     'content-type': 'application/json',

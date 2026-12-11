@@ -9,12 +9,16 @@ import { conflict, notFound } from '../../lib/errors.js';
 import { emitEvent } from '../../lib/outbox.js';
 import { writeAudit } from '../../lib/audit.js';
 import { assertLocationAccess, hasPermission, requirePermission } from '../auth/context.js';
-import { postInventoryMovement, availableFromBalance } from '../inventory/service.js';
+import { postInventoryMovement } from '../inventory/service.js';
+import { consumeOfflineStock } from '../sync/offlineStock.js';
 import { consumeFifoCost } from '../inventory/costing.js';
 import { resolvePromotions, resolveUnitPrices, promotionDiscount } from '../pricing/service.js';
 import { creditInternalTender, debitInternalTender, earnLoyalty } from '../value/service.js';
 import { recordCommission, reverseCommissionForRefund } from '../team/commission.js';
 import { verifyCashierProof } from '../../lib/cashier-proof.js';
+import { offlineCashFingerprint, storedOfflineCashFingerprint } from './offlineCashReplay.js';
+import { verifyOfflineCatalogueProof } from '../../lib/offline-catalog-proof.js';
+import {verifyColdDeviceSignature} from '../../lib/cold-offline-grant.js';
 
 const saleSchema = z.object({
   locationId: z.string().min(1),
@@ -24,6 +28,8 @@ const saleSchema = z.object({
   clientReference: z.string().min(8).max(200).optional(),
   offline: z.boolean().default(false),
   catalogRevision: z.coerce.number().int().positive().optional(),
+  catalogueProof: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  coldSignature: z.string().max(100).optional(),
   occurredAt: z.coerce.date().optional(),
   customerId: z.string().optional(),
   salespersonUserId: z.string().optional(),
@@ -48,12 +54,13 @@ const saleSchema = z.object({
 
 export async function salesRoutes(app: FastifyInstance) {
   app.get('/v1/sales', { preHandler: requirePermission('sales.read') }, async request => {
-    const query = z.object({ locationId: z.string().optional(), limit: z.coerce.number().int().min(1).max(200).default(50) }).parse(request.query);
+    const query = z.object({ locationId: z.string().optional(), recordId:z.string().regex(/^[A-Za-z0-9_-]{1,128}$/).optional(), limit: z.coerce.number().int().min(1).max(200).default(50) }).parse(request.query);
     if (query.locationId) assertLocationAccess(request, query.locationId);
     const allowedLocations = request.auth.allLocations ? undefined : [...request.auth.locationIds];
     const sales = await prisma.sale.findMany({
       where: {
         tenantId: request.auth.tenantId,
+        ...(query.recordId?{id:query.recordId}:{}),
         ...(query.locationId ? { locationId: query.locationId } : allowedLocations ? { locationId: { in: allowedLocations } } : {})
       },
       include: {
@@ -80,24 +87,78 @@ export async function salesRoutes(app: FastifyInstance) {
       throw conflict('This role cannot apply line discounts');
     }
 
+    // The browser cash contract is deliberately narrow; unsupported tender, allocation
+    // and attribution must use an online checkout rather than a partial replay.
+    if (body.offline && (!body.deviceId || !body.registerId || !body.registerSessionId ||
+        !body.clientReference || !body.catalogRevision || !body.occurredAt ||
+        body.customerId !== undefined || body.salespersonUserId !== undefined || body.salespersonProof !== undefined ||
+        body.promotionCode !== undefined || body.payments.length !== 1 ||
+        body.payments.some(p => p.method !== 'CASH' || p.provider !== undefined || p.providerRef !== undefined ||
+          p.paymentIntentId !== undefined || p.accountCode !== undefined) ||
+        body.lines.some(l => l.discount !== 0 || l.lotAllocations.length || l.serialNumberIds.length) ||
+        new Set(body.lines.map(l => l.productVariantId)).size !== body.lines.length)) {
+      throw conflict('Offline checkout requires one cash payment, an exact device and register session, and standard catalogue items');
+    }
+    const fingerprint = body.offline ? offlineCashFingerprint(request.auth.tenantId, request.auth.userId, body) : null;
     return serializable(async tx => {
       const tenant = await tx.tenant.findUnique({ where: { id: request.auth.tenantId } });
       if (!tenant?.active) throw notFound('Tenant not found');
       if (body.clientReference) {
         const existingSale = await tx.sale.findUnique({ where: { tenantId_clientReference: { tenantId: tenant.id, clientReference: body.clientReference } }, include: { lines: true, payments: true } });
-        if (existingSale) return existingSale;
+        if (existingSale) {
+          // A reference is not an authorization token. A retry must never
+          // disclose an existing sale from a different location.
+          if (existingSale.locationId !== body.locationId)
+            throw conflict('Sale reference is already in use');
+          assertLocationAccess(request, existingSale.locationId);
+          if (body.offline || existingSale.offline) {
+            // Old receipts without a persisted fingerprint cannot prove exact replay.
+            // Keep them intact and route ambiguous retries to manual reconciliation.
+            if (!fingerprint || !existingSale.offline ||
+                existingSale.createdBy !== request.auth.userId ||
+                storedOfflineCashFingerprint(existingSale.payments[0]?.metadata) !== fingerprint) {
+              throw conflict('Sale reference already exists; exact offline replay could not be verified');
+            }
+          }
+          return existingSale;
+        }
       }
       const effectiveAt = body.offline ? body.occurredAt : new Date();
       if (body.offline && (!body.deviceId || !body.clientReference || !body.catalogRevision || !body.occurredAt)) throw conflict('Offline sales require deviceId, clientReference, catalogRevision and occurredAt');
       if (body.occurredAt && body.occurredAt.getTime() > Date.now() + 5 * 60_000) throw conflict('Sale time cannot be in the future');
       let offlineRevision: { id: string; revision: number; createdAt: Date; expiresAt: Date } | null = null;
+      let offlineLeaseId: string | null = null;
+      let coldCheckout=false;
       if (body.offline) {
         if (!tenant.offlineSalesEnabled) throw conflict('Offline sales are disabled for this tenant');
         const device = await tx.device.findFirst({ where: { id: body.deviceId, tenantId: tenant.id, locationId: body.locationId, active: true } });
         if (!device) throw notFound('Registered offline device not found');
-        if (body.registerId && device.registerId && body.registerId !== device.registerId) throw conflict('Offline sale register does not match registered device');
+        if (body.registerId !== device.registerId) throw conflict('Offline sale register does not match registered device');
+        if (!body.registerId || !verifyOfflineCatalogueProof(body.catalogueProof, {
+          tenantId: tenant.id, deviceId: device.id, locationId: device.locationId,
+          registerId: body.registerId, revision: body.catalogRevision!
+        })) throw conflict('Offline catalogue was not issued to this registered device');
         offlineRevision = await tx.catalogRevision.findUnique({ where: { tenantId_revision: { tenantId: tenant.id, revision: body.catalogRevision! } } });
         if (!offlineRevision) throw conflict('Offline catalogue revision was not found');
+        const lease = await tx.offlineRegisterLease.findUnique({ where: { tenantId_catalogRevision: { tenantId: tenant.id, catalogRevision: body.catalogRevision! } } });
+        if (!lease || lease.deviceId !== device.id || lease.registerSessionId !== body.registerSessionId || lease.reconciledAt)
+          throw conflict('Offline register obligation is missing, mismatched or already reconciled; retain cash receipt for review');
+        if(lease.coldPublicKey){
+          coldCheckout=true;
+          if(lease.issuedBy!==request.auth.userId||!lease.coldGrantDigest||!lease.coldExpiresAt||effectiveAt!>lease.coldExpiresAt||
+            !fingerprint||!verifyColdDeviceSignature(lease.coldPublicKey,body.coldSignature,'v79-pos-cold-receipt-v1',lease.coldGrantDigest,fingerprint))
+            throw conflict('Exact enrolled cashier and device-signed offline receipt required');
+          if(body.lines.length>100||body.lines.some(l=>!Number.isSafeInteger(Math.round(l.quantity*10000))||new Prisma.Decimal(l.quantity).decimalPlaces()>4))
+            throw conflict('Invalid cold checkout quantity');
+        }else if(body.coldSignature)throw conflict('No cold device grant for this allocation');
+        // New offline sales must fit the stored decimal precision. Accepted
+        // exact historical receipts still return through the replay path above.
+        if(body.lines.some(l=>new Prisma.Decimal(l.quantity).decimalPlaces()>4||
+             !Number.isSafeInteger(Math.round(l.quantity*10000)))||
+           body.payments.some(p=>new Prisma.Decimal(p.amount).decimalPlaces()>2||
+             !Number.isSafeInteger(Math.round(p.amount*100))))
+          throw conflict('Offline quantities or cash precision cannot be posted; retain the receipt for review');
+        offlineLeaseId=lease.id;
         if (effectiveAt! < offlineRevision.createdAt || effectiveAt! > offlineRevision.expiresAt) throw conflict('Offline sale occurred outside the catalogue snapshot validity window');
         await tx.device.update({ where: { id: device.id }, data: { lastSeenAt: new Date() } });
       }
@@ -107,7 +168,7 @@ export async function salesRoutes(app: FastifyInstance) {
         if (!register) throw notFound('Register not found at this location');
         if (body.offline && body.registerSessionId) {
           registerSession = await tx.registerSession.findFirst({
-            where: { id: body.registerSessionId, registerId: body.registerId, tenantId: tenant.id, openedAt: { lte: effectiveAt! }, OR: [{ closedAt: null }, { closedAt: { gte: effectiveAt! } }] },
+            where: { id: body.registerSessionId, registerId: body.registerId, tenantId: tenant.id, status: 'OPEN', openedAt: { lte: effectiveAt! } },
             select: { id: true }
           });
         } else {
@@ -154,6 +215,10 @@ export async function salesRoutes(app: FastifyInstance) {
       const lotMap = new Map(lotRows.map(r => [r.id, r]));
       for (const input of body.lines) {
         const variant = byId.get(input.productVariantId)!;
+        if(coldCheckout&&!variant.trackStock)throw conflict('Cold checkout requires reserved tracked stock');
+        if (body.offline && (variant.product.productType === 'SERIALIZED' ||
+            variant.product.productType === 'LOT_TRACKED' || variant.requiresExpiry))
+          throw conflict('Tracked serial and lot items require online checkout');
         if (variant.product.productType === 'SERIALIZED') {
           if (!Number.isInteger(input.quantity) || input.serialNumberIds.length !== input.quantity) throw conflict('Serialized sales require one serial number per unit');
           for (const serialId of input.serialNumberIds) { const serial=serialMap.get(serialId); if (!serial || serial.productVariantId !== variant.id) throw conflict('Serial number is not available for this product/location'); }
@@ -166,7 +231,7 @@ export async function salesRoutes(app: FastifyInstance) {
 
       const [customerPrices, promotions] = await Promise.all([
         body.offline ? Promise.resolve(new Map<string, number>()) : resolveUnitPrices(tx, { tenantId: tenant.id, customerId: body.customerId, variantIds, effectiveAt: effectiveAt ?? undefined }),
-        resolvePromotions(tx, { tenantId: tenant.id, variantIds, promotionCode: body.promotionCode, effectiveAt: effectiveAt ?? undefined })
+        body.offline ? Promise.resolve([] as Awaited<ReturnType<typeof resolvePromotions>>) : resolvePromotions(tx, { tenantId: tenant.id, variantIds, promotionCode: body.promotionCode, effectiveAt: effectiveAt ?? undefined })
       ]);
       if (body.promotionCode && promotions.length === 0) throw conflict('Promotion code is invalid or inactive');
       const promotionTotals = new Map<string, number>();
@@ -246,6 +311,11 @@ export async function salesRoutes(app: FastifyInstance) {
         const calculated = totals.lines[index];
         let unitCost = line.variant.baseCost;
         if (line.variant.trackStock) {
+          if(body.offline) {
+            if(!offlineLeaseId||!body.deviceId)throw conflict('Offline stock reservation required');
+            if(new Prisma.Decimal(line.quantity).decimalPlaces()>4)throw conflict('Offline quantity precision exceeds stock precision');
+            await consumeOfflineStock(tx,{id:offlineLeaseId,tenantId:tenant.id,locationId:body.locationId,deviceId:body.deviceId,userId:request.auth.userId},line.variant.id,line.quantity);
+          }
           await postInventoryMovement(tx, {
             tenantId: tenant.id,
             locationId: body.locationId,
@@ -256,19 +326,8 @@ export async function salesRoutes(app: FastifyInstance) {
             referenceId: sale.id,
             performedBy: request.auth.userId,
             deviceId: body.deviceId,
-            allowNegative: body.offline
+            allowNegative: false
           });
-          if (body.offline) {
-            const balance = await tx.inventoryBalance.findUnique({ where: { tenantId_locationId_productVariantId: { tenantId: tenant.id, locationId: body.locationId, productVariantId: line.variant.id } } });
-            if (balance) {
-              const available = availableFromBalance(balance);
-              if (available.lt(0)) await tx.inventoryException.upsert({
-                where: { tenantId_saleId_productVariantId_type: { tenantId: tenant.id, saleId: sale.id, productVariantId: line.variant.id, type: 'OFFLINE_OVERSELL' } },
-                create: { tenantId: tenant.id, locationId: body.locationId, saleId: sale.id, productVariantId: line.variant.id, type: 'OFFLINE_OVERSELL', quantityShort: available.abs() },
-                update: { quantityShort: available.abs(), resolvedAt: null, resolvedBy: null }
-              });
-            }
-          }
           unitCost = await consumeFifoCost(tx, {
             tenantId: tenant.id,
             locationId: body.locationId,
@@ -317,7 +376,7 @@ export async function salesRoutes(app: FastifyInstance) {
         if (verifiedIntent?.providerRef) providerRef = verifiedIntent.providerRef;
         const recordedPayment = await tx.payment.create({ data: {
           tenantId: tenant.id, saleId: sale.id, method: PaymentMethod[payment.method], status: PaymentStatus.COMPLETED,
-          amount: payment.amount, registerSessionId: registerSession?.id, provider: payment.provider ?? (['STORE_CREDIT','GIFT_CARD','LOYALTY_POINTS'].includes(payment.method) ? 'V79_INTERNAL' : undefined), providerRef
+          amount: payment.amount, registerSessionId: registerSession?.id, ...(fingerprint ? { metadata: { offlineCashFingerprintV1: fingerprint } } : {}), provider: payment.provider ?? (['STORE_CREDIT','GIFT_CARD','LOYALTY_POINTS'].includes(payment.method) ? 'V79_INTERNAL' : undefined), providerRef
         }});
         if (verifiedIntent) await tx.paymentIntent.update({ where: { id: verifiedIntent.id }, data: { paymentId: recordedPayment.id, saleId: sale.id } });
         payments.push(recordedPayment);

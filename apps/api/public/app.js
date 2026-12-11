@@ -1,4 +1,5 @@
 import { renderKpiReports } from './reports-ui.js';
+import { deviceKey, getDevice, saveDevice, queueCashSale, pendingSales, hasPendingRegisterSales, markConflict, removeSale, exportCashRecovery, importCashRecovery, claimDevice, freezeOfflineRegister } from './offline-sales.js';
 
 // Apply only an explicit saved preference; new visitors use the shared light theme.
 try {
@@ -47,6 +48,8 @@ const state = {
   tenant: "",
   me: null,
   page: "overview",
+  recordHint: null,
+  recordSales: [],
   data: {},
   cart: [],
   reference: key(),
@@ -68,7 +71,27 @@ const state = {
   demo: false,
   busy: false,
   loadErrors: {},
+  offlineDevice: null,
+  pendingOffline: [],
+  offlineStorageAvailable: false,
 };
+let workspaceGeneration = 0;
+function clearWorkspaceData() {
+  workspaceGeneration++;
+  state.token = ""; state.tenant = ""; state.me = null; state.demo = false;
+  state.data = {}; state.loadErrors = {}; state.cart = []; state.reference = key();
+  state.recordHint=null;state.recordSales=[];state.page="overview";state.search="";
+  state.lastRegisterClose = null; state.selectedRegister = ""; state.offlineDevice = null;
+  state.selectedSale="";state.selectedReturnLine="";state.selectedCommerceOrder="";state.selectedStockCount="";
+  state.selectedStockCountLine="";state.selectedTransfer="";state.selectedOrder="";state.transferSerials=[];state.transferLots=[];
+  state.reportPeriod="week";state.reportLocation="";state.reportMetric="netSales";state.reportError="";state.reportTrends=null;
+  state.pendingOffline = []; state.offlineStorageAvailable = false; state.busy=false;
+  document.querySelector("#dialog")?.remove();
+}
+function verifiedScope() {
+  const generation=workspaceGeneration, tenant=state.tenant, user=state.me?.userId;
+  return () => generation===workspaceGeneration && !state.demo && !!user && state.tenant===tenant && state.me?.userId===user;
+}
 let toastTimer;
 function toast(message, error = false) {
   toastBox.textContent = message;
@@ -234,11 +257,13 @@ async function api(path, options = {}) {
     throw Error(
       "Demo mode is read-only. Connect a Hub account to save changes.",
     );
+  const generation = workspaceGeneration;
   const response = await fetch(path, {
     ...options,
     headers: {
       ...(state.token ? { Authorization: `Bearer ${state.token}` } : {}),
       ...(state.tenant ? { "x-v79-tenant-id": state.tenant } : {}),
+      ...(state.me?.userId ? { "x-v79-expected-user": state.me.userId } : {}),
       ...(options.body ? { "Content-Type": "application/json" } : {}),
       ...(options.headers || {}),
     },
@@ -250,15 +275,16 @@ async function api(path, options = {}) {
   } catch {
     body = {};
   }
+  if (generation !== workspaceGeneration) throw Error("Workspace changed. Request discarded.");
   if (!response.ok) {
     if (response.status === 401) {
-      state.token = "";
-      state.me = null;
+      rememberRecordHint(null);
+      clearWorkspaceData();
       renderUnauthenticated();
     }
-    throw Error(
-      body.message || body.error || `Request failed (${response.status})`,
-    );
+    const error = Error(body.message || body.error || `Request failed (${response.status})`);
+    error.status = response.status;
+    throw error;
   }
   return body;
 }
@@ -284,7 +310,7 @@ function normalizeLoadedData(key, body) {
 }
 function registerCloseReconciliation(register) {
   const result = state.lastRegisterClose;
-  if (!register || register.sessions?.[0] || !result ||
+  if (state.demo || !can("register.read") || !register || register.sessions?.[0] || !result ||
       result.status !== "CLOSED" || result.registerId !== register.id) return "";
   const fields = ["expectedCash", "closingCash", "cashVariance"];
   if (fields.some(key => result[key] === null || result[key] === undefined ||
@@ -295,16 +321,20 @@ function registerCloseReconciliation(register) {
     <div class="row"><span>Expected cash</span><strong>${cash(result.expectedCash)}</strong></div>
     <div class="row"><span>Counted cash</span><strong>${cash(result.closingCash)}</strong></div>
     <div class="row"><span>Variance</span><strong>${cash(result.cashVariance)}</strong></div>
-    <p class="footnote">Variance is counted cash minus expected cash. These amounts are from the closed register session.</p>
+    <p class="footnote">Variance is counted cash minus expected cash. These are the original close figures.</p>
+    ${result.reconciliation && Number(result.reconciliation.lateOfflineSaleCount) > 0 ? `<div class="notice warn" role="status"><strong>${h(result.reconciliation.lateOfflineSaleCount)} offline sale(s) recorded after closure</strong><div>Current ledger expected cash: ${cash(result.reconciliation.currentExpectedCash)}</div><div>Current variance: ${cash(result.reconciliation.currentCashVariance)}</div><small>Review the cash reconciliation. Original close figures have not been overwritten.</small></div>` : ""}
   </section>`;
 }
 async function load() {
   if (state.demo) {
+    state.lastRegisterClose = null;
     state.data = demoData();
     state.loadErrors = {};
     state.selectedRegister = "reg1";
     return;
   }
+  const current = verifiedScope();
+  if (!current()) return;
   const requests = [
     ["products", "/v1/products", "catalogue.read"],
     ["registers", "/v1/registers", "register.read"],
@@ -327,6 +357,7 @@ async function load() {
       can(permission) ? normalizeLoadedData(key, await api(path)) : (key === "dashboard" ? {} : key === "team" ? { members: [] } : []),
     ]),
   );
+  if (!current()) return;
   state.loadErrors = {};
   for (const [index, result] of results.entries()) {
     if (result.status === "fulfilled") {
@@ -342,19 +373,51 @@ async function load() {
     !state.data.registers?.some((r) => r.id === state.selectedRegister)
   )
     state.selectedRegister = state.data.registers?.[0]?.id || "";
+  try {
+    const device = state.selectedRegister ? await getDevice(state.tenant, state.selectedRegister) : null;
+    if (!current()) return;
+    const pending = can("sales.create") ? await pendingSales(state.tenant, state.me.userId) : [];
+    if (!current()) return;
+    state.offlineDevice = device;
+    state.pendingOffline = pending;
+    state.offlineStorageAvailable = true;
+  } catch {
+    if (!current()) return;
+    state.offlineDevice = null;
+    state.offlineStorageAvailable = false;
+    toast("Offline queue storage is unavailable on this browser.", true);
+  }
+  const hint=state.recordHint;
+  if(hint?.type==="sale"&&can("sales.read")){
+    try{
+      const result=await api("/v1/sales?limit=1&recordId="+encodeURIComponent(hint.id));
+      if(current()&&state.recordHint===hint)state.recordSales=normalizeLoadedData("sales",result).filter(row=>row.id===hint.id);
+    }catch{if(current()&&state.recordHint===hint)state.recordSales=[];}
+  }
+  if (!current()) return;
+  if (!can("register.read") || state.loadErrors.registers) state.lastRegisterClose = null;
   // Reopen an existing close receipt after refresh without creating a new sale
   // or closing another register session. Server authorization still applies.
   const register = currentRegister();
-  if (can("register.read") && register && !register.sessions?.[0] &&
-      state.lastRegisterClose?.registerId !== register.id) {
+  if (can("register.read") && register && !register.sessions?.[0]) {
+    const tenantId = state.tenant, userId = state.me?.userId;
     const sale = (state.data.sales || []).find(row =>
       row.registerId === register.id && row.registerSessionId);
-    if (sale) {
+    const sessionId = state.lastRegisterClose?.registerId === register.id
+      ? state.lastRegisterClose.id : sale?.registerSessionId;
+    if (sessionId && !state.loadErrors.registers) {
       try {
-        const receipt = await api(`/v1/register-sessions/${encodeURIComponent(sale.registerSessionId)}/reconciliation`);
-        if (receipt.session?.status === "CLOSED" && receipt.session.registerId === register.id)
-          state.lastRegisterClose = receipt.session;
-      } catch (error) { if (state.me) toast("Register reconciliation is unavailable. Please refresh.", true); }
+        const receipt = await api(`/v1/register-sessions/${encodeURIComponent(sessionId)}/reconciliation`);
+        if (state.tenant === tenantId && state.me?.userId === userId && currentRegister()?.id === register.id &&
+            receipt.session?.status === "CLOSED" && receipt.session.registerId === register.id)
+          state.lastRegisterClose = { ...receipt.session, reconciliation: receipt.reconciliation };
+      } catch (error) {
+        if (state.tenant === tenantId && state.me?.userId === userId) {
+          if (state.lastRegisterClose?.id === sessionId)
+            state.lastRegisterClose = { ...state.lastRegisterClose, reconciliation: null };
+          toast("Register reconciliation is unavailable. Please refresh.", true);
+        }
+      }
     }
   }
 }
@@ -496,12 +559,25 @@ function pageContent() {
     customers: ["customers"], sales: ["sales"], orders: ["orders"],
     purchasing: ["suppliers", "purchaseOrders"], replenishment: ["recommendations"],
   };
-  if ((dependencies[state.page] || []).some(key => state.loadErrors?.[key])) {
+  const usableOfflineRegister = state.page === "register" && state.offlineDevice?.snapshot &&
+    new Date(state.offlineDevice.snapshot.expiresAt).getTime() > Date.now() &&
+    Array.isArray(state.data.products) && Array.isArray(state.data.registers) &&
+    Array.isArray(state.data.inventory);
+  if (!usableOfflineRegister && (dependencies[state.page] || []).some(key => state.loadErrors?.[key])) {
     const label = tabs.find(([id]) => id === state.page)?.[1] || "Workspace";
     return header(label, "This section could not be refreshed.") +
       '<section class="card section"><h2>Data unavailable</h2><p class="muted">Refresh this section before continuing. Previously loaded data may be out of date.</p><button class="btn primary" data-action="refresh">Retry this section</button></section>';
   }
   return pages[state.page]();
+}
+function recoveryNotice() {
+  if (state.demo || !state.me || !can("sales.create")) return "";
+  const count = state.pendingOffline.length;
+  return `<details class="notice" ${count || !state.offlineStorageAvailable ? "open" : ""}><summary><strong>Offline cash recovery</strong> · ${state.offlineStorageAvailable ? h(count) + " pending sale(s)" : "Queue status unavailable"}</summary>
+    <p>Recover pending sales after a verified online sign-in, even if register data is unavailable. Never clear browser storage until reconciliation. Back up the encrypted queue before changing devices.</p>
+    <div class="actions"><button class="btn" data-action="sync-offline" ${count && state.offlineStorageAvailable && !state.busy ? "" : "disabled"}>Sync pending sales</button><button class="btn" data-action="backup-offline" ${count && state.offlineStorageAvailable && !state.busy ? "" : "disabled"}>Export encrypted recovery</button><button class="btn" data-action="restore-offline" ${state.offlineStorageAvailable && !state.busy ? "" : "disabled"}>Restore encrypted recovery</button></div>
+    ${state.pendingOffline.filter(row => row.conflict).map(row => `<p role="alert">Sale ${h(row.clientReference)} needs review: ${h(row.conflict)}</p>`).join("")}
+    <small>Keep the recovery passphrase separate from the file. Import does not charge a payment, overwrite existing pending sales or authorise a sale. The server checks every replay.</small></details>`;
 }
 function render() {
   if (!state.me && !state.demo) return renderUnauthenticated();
@@ -516,7 +592,7 @@ function render() {
       const rows = allowed.filter(([id]) => ids.includes(id));
       return rows.length ? `<div class="nav-group"><div class="nav-label">${group}</div>${rows.map(navButton).join("")}</div>` : "";
     }).join("");
-  root.innerHTML = `<div class="shell"><aside class="sidebar"><div class="brand"><img src="/brand/icon-64.png" width="44" height="44" alt=""><span>Vision79 <b>POS</b><small>COMMERCE WORKSPACE</small></span></div><nav class="nav" aria-label="Main navigation">${nav}</nav><div class="sidebar-foot"><strong>${state.demo ? "Demo workspace" : "Hub workspace"}</strong><span>${state.demo ? "Sample data · no changes saved" : `Role: ${h(title)}`}</span></div><a class="hub-link" href="https://hub.v79sl.com/">← Back to Vision79 Hub</a><div class="sidebar-tagline">From Idea to Advantage.</div></aside><div class="work"><header class="topbar"><div><div class="top-eyebrow">Vision79 / Point of sale</div><strong>${h(label)}</strong><div class="meta">${state.demo ? "Demo · sample data" : h(title)}</div></div><div class="top-actions"><button class="btn compact" data-action="theme" aria-label="${document.documentElement.dataset.theme === "dark" ? "Switch to light appearance" : "Switch to dark appearance"}">${document.documentElement.dataset.theme === "dark" ? "Light mode" : "Dark mode"}</button><button class="btn compact" data-action="refresh">Refresh</button><button class="btn compact" data-action="signout">${state.demo ? "Exit demo" : "Sign out"}</button></div></header><main class="content" id="main" tabindex="-1">${state.demo ? '<div class="notice demo-notice">Demo workspace · sample data · sales and changes are never saved.</div>' : ""}${loadNotice()}${pageContent()}</main><footer class="workspace-footer">Vision79 POS <span>Currency: XCD (EC$) · Powered by Vision79 Digital</span></footer></div></div>`;
+  root.innerHTML = `<div class="shell"><aside class="sidebar"><div class="brand"><img src="/brand/icon-64.png" width="44" height="44" alt=""><span>Vision79 <b>POS</b><small>COMMERCE WORKSPACE</small></span></div><nav class="nav" aria-label="Main navigation">${nav}</nav><div class="sidebar-foot"><strong>${state.demo ? "Demo workspace" : "Hub workspace"}</strong><span>${state.demo ? "Sample data · no changes saved" : `Role: ${h(title)}`}</span></div><a class="hub-link" href="https://hub.v79sl.com/">← Back to Vision79 Hub</a><div class="sidebar-tagline">From Idea to Advantage.</div></aside><div class="work"><header class="topbar"><div><div class="top-eyebrow">Vision79 / Point of sale</div><strong>${h(label)}</strong><div class="meta">${state.demo ? "Demo · sample data" : h(title)}</div></div><div class="top-actions"><button class="btn compact" data-action="theme" aria-label="${document.documentElement.dataset.theme === "dark" ? "Switch to light appearance" : "Switch to dark appearance"}">${document.documentElement.dataset.theme === "dark" ? "Light mode" : "Dark mode"}</button><button class="btn compact" data-action="refresh">Refresh</button><button class="btn compact" data-action="signout">${state.demo ? "Exit demo" : "Sign out"}</button></div></header><main class="content" id="main" tabindex="-1">${state.demo ? '<div class="notice demo-notice">Demo workspace · sample data · sales and changes are never saved.</div>' : ""}${loadNotice()}${recoveryNotice()}${pageContent()}</main><footer class="workspace-footer">Vision79 POS <span>Currency: XCD (EC$) · Powered by Vision79 Digital</span></footer></div></div>`;
   // Keep the current section visible in the horizontal mobile navigation.
   // Scroll only the navigation region; never move the checkout/document viewport.
   const navigation = document.querySelector(".nav");
@@ -575,6 +651,180 @@ function totals() {
     total: round(lines.reduce((a, x) => a + x.total, 0)),
   };
 }
+async function prepareOfflineCash(allocations = []) {
+  if (state.demo || !state.me || !can("sales.create")) throw Error("Connect an authorised POS workspace.");
+  if (state.busy) return;
+  const register = currentRegister();
+  if (!register?.sessions?.[0]) throw Error("Open the register before preparing offline sales.");
+  const tenantId = state.tenant, userId = state.me.userId, sessionId = register.sessions[0].id;
+  const current=verifiedScope();
+  const sameRegister = () => current() && state.tenant === tenantId && state.me?.userId === userId &&
+    can("sales.create") && currentRegister()?.id === register.id &&
+    currentRegister()?.sessions?.[0]?.id === sessionId;
+  state.busy = true;
+  try {
+    let record = await getDevice(tenantId, register.id);
+    if (!sameRegister()) return;
+    if (!record) {
+      if (!can("devices.manage")) throw Error("An administrator must register this browser for offline sales first.");
+      record = await claimDevice(tenantId, register.id);
+    }
+    if (!sameRegister()) return;
+    if (!record.registered && !record.snapshot) {
+      if (!can("devices.manage")) throw Error("An administrator must register this browser for offline sales first.");
+      await api("/v1/devices", { method: "POST", body: JSON.stringify({
+        name: "POS browser " + register.name, deviceKey: record.deviceKey,
+        locationId: register.locationId, registerId: register.id
+      }) });
+      record = await saveDevice({...record,registered:true});
+    }
+    if (!sameRegister()) return;
+    const snapshot = await api("/v1/sync/bootstrap", {
+      method: "POST", body: JSON.stringify({ deviceKey: record.deviceKey, allocations })
+    });
+    if (snapshot.device.locationId !== register.locationId || snapshot.device.registerId !== register.id || snapshot.registerSessionId !== sessionId)
+      throw Error("Registered offline device does not match this register session.");
+    record = await saveDevice({...record,registered:true,snapshot});
+    if (!sameRegister()) return;
+    state.offlineDevice = record;
+    await load();
+    if(!sameRegister())return;
+    toast(record.frozen ? "Offline queue frozen; finish reconciliation before preparing again." : snapshot.existingAllocation ? "Existing device allocation recovered; no additional stock reserved." : "Offline catalogue and stock allocation prepared");
+  } finally {
+    if(current())state.busy=false;
+    if (sameRegister()) render();
+  }
+}
+function offlineAvailableFor(id) {
+  const d=state.offlineDevice, snapshot=d?.snapshot;
+  return !d?.frozen && snapshot?.registerSessionId===currentRegister()?.sessions?.[0]?.id &&
+    d?.key===deviceKey(state.tenant,state.selectedRegister) && Date.parse(snapshot?.expiresAt)>Date.now()
+    ? Number(d.remainingStockUnits?.[id]||0)/10000 : 0;
+}
+function offlineEstimate() {
+  const snapshot = state.offlineDevice?.snapshot;
+  if (!snapshot || state.offlineDevice.frozen || snapshot.registerSessionId!==currentRegister()?.sessions?.[0]?.id || !/^[a-f0-9]{64}$/.test(snapshot.catalogueProof || "") || state.offlineDevice.key !== deviceKey(state.tenant, state.selectedRegister) ||
+      !(new Date(snapshot.expiresAt).getTime() > Date.now()))
+    throw Error("Offline catalogue expired. Reconnect and prepare it again.");
+  const lines = state.cart.map(item => {
+    const product = snapshot.products.find(row => row.productVariantId === item.id);
+    if (!product) throw Error("A cart item is missing from the offline catalogue.");
+    if (product.productType === "SERIALIZED" || product.productType === "LOT_TRACKED" || product.requiresExpiry)
+      throw Error("Tracked serial and lot items require online checkout.");
+    const units=Math.round(item.quantity*10000);
+    if(!Number.isSafeInteger(units)||units<=0||Math.abs(item.quantity-units/10000)>1e-8)
+      throw Error("Offline quantity must be positive with no more than four decimal places.");
+    if(product.trackStock && units>(state.offlineDevice.remainingStockUnits?.[item.id]||0))
+      throw Error("Not enough stock allocated to this offline device. Do not accept additional cash.");
+    const taxable = Number(product.sellPrice) * item.quantity;
+    const tax = taxable * Math.max(0, Number(product.taxRate));
+    if (!Number.isFinite(taxable + tax) || taxable < 0 || item.quantity <= 0)
+      throw Error("Invalid offline catalogue price or quantity.");
+    return { productVariantId: item.id, quantity: item.quantity, discount: 0,
+      lineTotal: round(taxable + tax) };
+  });
+  return { lines, total: round(lines.reduce((sum, line) => sum + line.lineTotal, 0)) };
+}
+async function saveOfflineCash(paid) {
+  const register = currentRegister(), device = state.offlineDevice?.snapshot;
+  if (state.demo || !state.me || !can("sales.create") || !register?.sessions?.[0])
+    throw Error("An authorised open register is required.");
+  if (device?.device?.locationId !== register.locationId || device?.device?.registerId !== register.id)
+    throw Error("Offline device is not assigned to this register.");
+  const estimate = offlineEstimate();
+  if (!estimate.lines.length || !Number.isFinite(paid) || paid<=0 || round(paid)!==paid ||
+      !Number.isSafeInteger(Math.round(paid*100)) || paid < estimate.total)
+    throw Error("Enter a positive cash amount to two decimal places covering the offline total.");
+  const occurredAt = new Date().toISOString();
+  const body = {
+    locationId: register.locationId, registerId: register.id,
+    registerSessionId: register.sessions[0].id, deviceId: device.device.id,
+    clientReference: state.reference, offline: true, catalogRevision: device.revision, catalogueProof: device.catalogueProof,
+    occurredAt, lines: estimate.lines.map(({ lineTotal, ...line }) => line),
+    payments: [{ method: "CASH", amount: paid }]
+  };
+  const tenantId = state.tenant, userId = state.me.userId;
+  const sameWorkspace=verifiedScope();
+  const updatedDevice=await queueCashSale({ tenantId, userId, clientReference: body.clientReference, occurredAt, body });
+  if (!sameWorkspace()) return;
+  if(currentRegister()?.id===body.registerId)state.offlineDevice=updatedDevice;
+  // Queue persistence is the success boundary, even if a subsequent list refresh fails.
+  if (state.reference === body.clientReference) {
+    state.cart = [];
+    state.reference = key();
+  }
+  try {
+    const pending = await pendingSales(tenantId, userId);
+    if (sameWorkspace()) state.pendingOffline = pending;
+  } catch {
+    if (sameWorkspace()) toast("Cash sale saved; queue display unavailable. Reconcile before closing.", true);
+    return;
+  }
+  if (sameWorkspace()) toast("Cash sale saved locally. Sync pending sales after reconnecting.");
+}
+async function syncOfflineCash() {
+  if (state.demo || !state.me || !can("sales.create")) throw Error("Reconnect to your authorised POS workspace.");
+  if (state.busy) return;
+  const tenantId = state.tenant, userId = state.me.userId;
+  const current=verifiedScope();
+  const sameWorkspace = () => current() && can("sales.create");
+  state.busy = true;
+  try {
+    const rows = await pendingSales(tenantId, userId);
+    let synced = 0;
+    for (const row of rows) {
+      if (!sameWorkspace()) return;
+      if (row.conflict) continue;
+      try {
+        const receipt = await api("/v1/sales", { method: "POST", body: JSON.stringify(row.body) });
+        if (receipt.clientReference !== row.clientReference || receipt.tenantId !== tenantId ||
+            receipt.registerId !== row.body.registerId || receipt.registerSessionId !== row.body.registerSessionId ||
+            receipt.deviceId !== row.body.deviceId || receipt.offline !== true || !receipt.id)
+          throw Object.assign(Error("Sync acknowledgement did not match the queued sale."), { status: 409 });
+        await removeSale(row);
+        synced++;
+      } catch (error) {
+        // A server rejection needs an operator decision; a network failure remains retryable.
+        if ([400, 409, 422].includes(error.status))
+          await markConflict(row, error.message);
+        break;
+      }
+    }
+    const pending = await pendingSales(tenantId, userId);
+    if (!sameWorkspace()) return;
+    state.pendingOffline = pending;
+    if (synced) await load();
+    if (!sameWorkspace()) return;
+    toast(`${synced} sale(s) synced; ${pending.length} pending`,
+      pending.some(row => row.conflict));
+  } finally {
+    if(current())state.busy=false;
+    if (sameWorkspace()) render();
+  }
+}
+async function reconcileOfflineRegister() {
+  if(state.demo||!state.me||!can("sales.create")||state.busy) return;
+  const current=verifiedScope(), tenantId=state.tenant, register=currentRegister(), snapshot=state.offlineDevice?.snapshot;
+  if(!register||!snapshot||snapshot.registerSessionId!==register.sessions?.[0]?.id)
+    throw Error("Prepare or recover the issued device snapshot before reconciliation.");
+  state.busy=true;
+  try {
+    const record=await freezeOfflineRegister(tenantId,register.id,snapshot.registerSessionId,snapshot.revision);
+    if(!current())return;
+    if(currentRegister()?.id===register.id)state.offlineDevice=record;
+    const receipt=await api("/v1/sync/reconcile-register",{method:"POST",body:JSON.stringify({
+      deviceKey:record.deviceKey,catalogRevision:snapshot.revision,registerSessionId:snapshot.registerSessionId,
+      catalogueProof:snapshot.catalogueProof,queueFrozenAndEmpty:true
+    })});
+    if(receipt.ok!==true||receipt.state!=="reconciled"||receipt.deviceId!==snapshot.device.id||
+      receipt.registerSessionId!==snapshot.registerSessionId||receipt.catalogRevision!==snapshot.revision)
+      throw Error("Reconciliation acknowledgement not verified. Queue remains frozen; retry.");
+    if(current()) {
+      await load();
+      if(current())toast("Offline device reconciled. Other issued devices must also reconcile before register close.");
+    }
+  } finally {if(current()){state.busy=false;render();}}
+}
 function register() {
   if (!can("sales.create"))
     return header("Register", "Checkout and tender") + needs("sales.create");
@@ -599,14 +849,19 @@ function register() {
       : !open
         ? `<div class="notice warn">Register is closed. Open it before taking payments.</div>`
         : `<div class="notice">${h(r.name)} is open · sales are recorded at ${h(r.location?.name)}</div>`) +
+    (open && Number.isSafeInteger(open._count?.offlineRegisterLeases) && open._count.offlineRegisterLeases > 0
+      ? `<div class="notice warn" role="status"><strong>${h(open._count.offlineRegisterLeases)} offline device obligation(s) remain.</strong> Each issued device must sync its cash sales and reconcile before this register can close. A lost device requires manual recovery; expiry alone does not prove an empty queue.</div>` : "") +
     registerCloseReconciliation(r) +
+    (!state.demo&&state.me?.lostDeviceRecoveryEnabled&&can("devices.manage")?'<div class="notice"><a href="/recovery-manager" target="_blank" rel="noopener">Independent lost-device recovery</a></div>':"") +
+    (!state.demo && r ? `<div class="notice"><strong>Offline cash</strong> · ${state.offlineDevice?.snapshot && !state.offlineDevice.frozen && state.offlineDevice.snapshot.registerSessionId===currentRegister()?.sessions?.[0]?.id && new Date(state.offlineDevice.snapshot.expiresAt).getTime() > Date.now() ? "Catalogue ready until " + h(new Date(state.offlineDevice.snapshot.expiresAt).toLocaleString("en-LC")) : "Prepare a catalogue while online"} · ${h(state.pendingOffline.length)} sale(s) pending sync.<div class="actions"><button class="btn" data-action="prepare-offline" ${open ? "" : "disabled"}>Prepare offline cash</button><button class="btn" data-action="reconcile-offline" ${open && state.offlineDevice?.snapshot ? "" : "disabled"}>Reconcile this offline device</button><button class="btn" data-action="sync-offline" ${state.pendingOffline.length ? "" : "disabled"}>Sync pending sales</button></div>${state.pendingOffline.filter(row => row.conflict).map(row => `<p role="alert">Sale ${h(row.clientReference)} needs review: ${h(row.conflict)}</p>`).join("")}<small>${state.me?.coldRestartEnabled ? '<a href="/cold/" target="_blank" rel="noopener">Open encrypted cold-restart register</a> · ' : ''}Only cash received can be queued. Keep this tab open during an outage; pending sales are stored in this browser until accepted by the server. Do not clear site data before reconciliation.</small></div>` : "") +
     `<div class="register-layout"><section class="card"><div class="row"><h2>Catalogue</h2><span class="muted">${matching.length} items</span></div><input class="search" id="product-search" type="search" placeholder="Search name, SKU or barcode" aria-label="Search products" value="${h(state.search)}"><div class="product-grid">${
       matching
         .map((v) => {
           const stock = balance(v.id, r?.locationId),
             available = Number(stock?.available || 0),
-            blocked = v.trackStock && available <= 0;
-          return `<button class="product" data-add="${h(v.id)}" ${blocked ? "disabled" : ""}><div><small>${h(v.sku)}</small><br><strong>${h(v.product.name)}</strong><br><small>${h(v.name)}</small></div><div class="row"><b>${cash(v.sellPrice)}</b><small>${v.trackStock ? (blocked ? "Out of stock" : `${h(available)} available`) : "Service"}</small></div></button>`;
+            offlineAvailable=offlineAvailableFor(v.id),
+            blocked = v.trackStock && available <= 0 && offlineAvailable <= 0;
+          return `<button class="product" data-add="${h(v.id)}" ${blocked ? "disabled" : ""}><div><small>${h(v.sku)}</small><br><strong>${h(v.product.name)}</strong><br><small>${h(v.name)}</small></div><div class="row"><b>${cash(v.sellPrice)}</b><small> ${v.trackStock ? (blocked ? "Out of stock" : `${h(available)} shared available${offlineAvailable>0?" · "+h(offlineAvailable)+" offline reserved":""}`) : "Service"}</small></div></button>`;
         })
         .join("") || empty("No matching items. Add a product to begin.")
     }</div></section><aside class="card section cart"><div class="row"><h2>Current sale</h2><button class="btn" data-action="clear-cart" ${state.cart.length ? "" : "disabled"}>Clear</button></div>${
@@ -618,13 +873,14 @@ function register() {
             })
             .join("")
         : empty("Tap a product to add it to this sale.")
-    }<hr class="divider"><div class="row"><span>Subtotal</span><strong>${cash(t.subtotal)}</strong></div><div class="row"><span>Estimated tax</span><strong>${cash(t.tax)}</strong></div><hr class="divider"><div class="row total"><span>Total</span><span>${cash(t.total)}</span></div><p class="footnote">Final pricing and tax are calculated by the server at checkout.</p><button class="btn primary" data-action="checkout" style="width:100%" ${!state.cart.length || !open || state.busy ? "disabled" : ""}>Charge ${cash(t.total)} →</button></aside></div>`
+    }<hr class="divider"><div class="row"><span>Subtotal</span><strong>${cash(t.subtotal)}</strong></div><div class="row"><span>Estimated tax</span><strong>${cash(t.tax)}</strong></div><hr class="divider"><div class="row total"><span>Total</span><span>${cash(t.total)}</span></div><p class="footnote">Final pricing and tax are calculated by the server at checkout.</p><button class="btn primary" data-action="checkout" style="width:100%" ${!state.cart.length || !open || state.busy ? "disabled" : ""}>Charge ${cash(t.total)} →</button>${!state.demo && state.offlineDevice?.snapshot && !state.offlineDevice.frozen && state.offlineDevice.snapshot.registerSessionId===currentRegister()?.sessions?.[0]?.id && new Date(state.offlineDevice.snapshot.expiresAt).getTime() > Date.now() ? `<button class="btn" data-action="offline-checkout" style="width:100%" ${!state.cart.length || !open || state.busy ? "disabled" : ""}>Save cash sale offline</button>` : ""}</aside></div>`
   );
 }
 function products() {
   if (!can("catalogue.read"))
     return header("Products", "Your catalogue") + needs("catalogue.read");
-  const rows = variants().map(
+  const focused=state.recordHint?.type==="product";
+  const rows = variants().filter(v=>!focused||v.id===state.recordHint.id).map(
     (v) =>
       `<tr><td><strong>${h(v.product.name)}</strong><small>${h(v.name)}</small></td><td>${h(v.sku)}</td><td>${h(v.product.category || "—")}</td><td>${cash(v.sellPrice)}</td><td>${v.trackStock ? "Tracked" : "Service"}</td></tr>`,
   );
@@ -636,7 +892,8 @@ function products() {
         ? `<button class="btn primary" data-modal="product">+ Add product</button>`
         : "",
     ) +
-    `<section class="card section">${rows.length ? table(["Product", "SKU", "Category", "Price", "Stock"], rows) : empty("No products yet. Add your first product to start selling.")}</section>`
+    (focused?'<div class="notice">Selected catalogue record. '+(rows.length?'<a class="btn compact" href="'+h(location.pathname+location.search+location.hash)+'" target="_blank" rel="noopener noreferrer">Open record in new tab</a> ':"")+'<button class="btn compact" data-page="products">Show all products</button></div>':"")+
+    `<section class="card section">${rows.length ? table(["Product", "SKU", "Category", "Price", "Stock"], rows) : empty(focused?"Requested product is unavailable.":"No products yet. Add your first product to start selling.")}</section>`
   );
 }
 function inventory() {
@@ -757,9 +1014,10 @@ function customers() {
 function sales() {
   if (!can("sales.read"))
     return header("Sales", "Transaction history") + needs("sales.read");
-  const rows = (state.data.sales || []).map(
+  const focused=state.recordHint?.type==="sale";
+  const rows = (focused?state.recordSales:(state.data.sales||[])).map(
     (x) =>
-      `<tr><td><strong>${h(x.number)}</strong><small>${h(date(x.createdAt))}</small></td><td>${h(x.customer?.name || "Walk-in")}</td><td>${h(x.payments?.map((p) => p.method.replaceAll("_", " ")).join(", ") || "—")}</td><td>${badge(x.status)}</td><td><strong>${cash(x.total)}</strong></td><td>${can("sales.refund") && ["COMPLETED","PARTIALLY_REFUNDED"].includes(x.status) ? `<button class="btn compact" data-return="${h(x.id)}">Return / refund</button>` : ""}</td></tr>`,
+      `<tr><td><strong>${h(x.number)}</strong><small>${h(date(x.createdAt))}</small></td><td>${h(x.customer?.name || "Walk-in")}</td><td>${h(x.payments?.map((p) => p.method.replaceAll("_", " ")).join(", ") || "—")}</td><td>${badge(x.status)}</td><td><strong>${cash(x.total)}</strong></td><td> ${!focused && can("sales.refund") && ["COMPLETED","PARTIALLY_REFUNDED"].includes(x.status) ? `<button class="btn compact" data-return="${h(x.id)}">Return / refund</button>` : ""}</td></tr>`,
   );
   return (
     header(
@@ -767,7 +1025,8 @@ function sales() {
       "Recent transactions and payment methods",
       `<button class="btn primary" data-page="register">+ New sale</button>`,
     ) +
-    `<section class="card section">${rows.length ? table(["Sale", "Customer", "Payment", "Status", "Total", "Actions"], rows) : empty("No sales to display.")}</section>`
+    (focused?'<div class="notice">Selected sale (read-only). '+(rows.length?'<a class="btn compact" href="'+h(location.pathname+location.search+location.hash)+'" target="_blank" rel="noopener noreferrer">Open record in new tab</a> ':"")+'<button class="btn compact" data-page="sales">Show recent sales</button></div>':"")+
+    `<section class="card section">${rows.length ? table(["Sale", "Customer", "Payment", "Status", "Total", "Actions"], rows) : empty(focused?"Requested sale is unavailable.":"No sales to display.")}</section>`
   );
 }
 function orders() {
@@ -1231,6 +1490,17 @@ function openModal(name) {
       "adjustment-form",
       "Record adjustment",
     );
+  if (name === "offline-checkout") {
+    try {
+      const estimate = offlineEstimate();
+      modal("Record offline cash", `<div class="field wide notice">Catalogue total ${cash(estimate.total)}. Verify reserved quantities and physical stock before accepting cash. This sale stays pending until sync.</div>` +
+        field("paid", "Cash received (XCD)", "number", estimate.total.toFixed(2),
+          'required min="0.01" step="0.01"') +
+        `<div class="field wide">Reference: ${h(state.reference)}</div>`,
+        "offline-form", "Save pending cash sale");
+    } catch (error) { toast(error.message, true); }
+    return;
+  }
   if (name === "checkout") {
     const t = totals();
     modal(
@@ -1327,6 +1597,9 @@ function openModal(name) {
     );
 }
 async function connect(token, tenant) {
+  rememberRecordHint(null);
+  clearWorkspaceData();
+  const generation=workspaceGeneration;
   state.token = token.trim();
   state.tenant = tenant.trim();
   state.demo = false;
@@ -1334,14 +1607,16 @@ async function connect(token, tenant) {
   state.loadErrors = {};
   state.lastRegisterClose = null;
   try {
-    state.me = await api("/v1/me");
+    const me = await api("/v1/me");
+    if (generation !== workspaceGeneration) return;
+    state.me = me;
     state.tenant = state.me.tenantId;
     await load();
     render();
     toast("Workspace connected");
   } catch (err) {
-    state.token = "";
-    state.me = null;
+    if (generation !== workspaceGeneration) return;
+    clearWorkspaceData();
     renderUnauthenticated();
     toast(`Could not connect: ${err.message}`, true);
   }
@@ -1374,25 +1649,90 @@ window.addEventListener("message", (event) => {
 if (window.opener)
   window.opener.postMessage({ type: "v79-pos-ready" }, hubOrigin);
 const params = new URLSearchParams(location.hash.replace(/^#/, ""));
-async function connectCookie() {
-  state.token = '';
-  state.demo = false;
-  state.me = await api('/v1/me');
+let nativeNavigationRevision=0;
+function rememberRecordHint(hint,push=false,keepPage=!!hint||push){
+  const prior=history.state&&typeof history.state==="object"?history.state:{};
+  const next={...prior};
+  delete next.v79PosRecordHint;delete next.v79PosNativePage;
+  if(keepPage&&state.me?.userId&&state.tenant&&!state.demo)
+    next.v79PosNativePage={tenantId:state.tenant,userId:state.me.userId,page:state.page};
+  if(hint&&state.me?.userId&&state.tenant&&!state.demo)
+    next.v79PosRecordHint={tenantId:state.tenant,userId:state.me.userId,type:hint.type,id:hint.id};
+  // A native record locator is not a launch credential. Keep it in the
+  // fragment (never sent to a server or referrer) and bind it to the tenant.
+  const fragment=hint&&state.me?.userId&&state.tenant&&!state.demo
+    ? "#"+new URLSearchParams({record:hint.type+":"+hint.id,workspace:state.tenant}).toString():"";
+  history[push?"pushState":"replaceState"](next,"",location.pathname+location.search+fragment);
+}
+async function restoreNativeHistory(){
+  const revision=++nativeNavigationRevision;
+  if(!state.me||state.demo)return;
+  if(state.busy||document.querySelector("#dialog")||state.cart.length){
+    rememberRecordHint(state.recordHint,false,true);
+    toast("Finish the active checkout or close the form before using browser history.",true);return;
+  }
+  const current=verifiedScope(),target=history.state?.v79PosNativePage,hint=history.state?.v79PosRecordHint;
+  try{
+    const me=await api("/v1/me");
+    if(!current()||revision!==nativeNavigationRevision)return;
+    if(me.userId!==state.me.userId||me.tenantId!==state.tenant){
+      clearWorkspaceData();rememberRecordHint(null);renderUnauthenticated();return;
+    }
+    if(state.busy||document.querySelector("#dialog")||state.cart.length){rememberRecordHint(state.recordHint,false,true);return;}
+    state.me=me;
+    const exact=target?.tenantId===me.tenantId&&target?.userId===me.userId;
+    const page=exact&&Object.hasOwn(pagePermissions,target.page)&&visibleTabs().some(([id])=>id===target.page)?target.page:visibleTabs()[0]?.[0]||"overview";
+    const validHint=exact&&hint?.tenantId===me.tenantId&&hint?.userId===me.userId&&
+      /^(product|sale):[A-Za-z0-9_-]{1,128}$/.test(hint.type+":"+hint.id)&&
+      page===(hint.type==="product"?"products":"sales");
+    state.page=page;state.recordHint=validHint?{type:hint.type,id:hint.id}:null;state.recordSales=[];state.search="";
+    rememberRecordHint(state.recordHint,false,true);render();
+    await load();
+    if(current()&&revision===nativeNavigationRevision){render();if(page==="reports")await loadTrends();}
+  }catch(error){if(current()&&revision===nativeNavigationRevision){rememberRecordHint(state.recordHint,false,true);toast("History view unavailable. Reconnect or refresh.",true);}}
+}
+window.addEventListener("popstate",()=>void restoreNativeHistory());
+async function connectCookie(recordId,restoreHint=false) {
+  clearWorkspaceData();
+  const generation=workspaceGeneration;
+  const me=await api('/v1/me');
+  if(generation!==workspaceGeneration)return;
+  state.me=me;
   state.tenant = state.me.tenantId;
+  const saved=restoreHint?history.state?.v79PosRecordHint:null;
+  const fragment=new URLSearchParams(location.hash.replace(/^#/,""));
+  // A new tab may reopen a native locator with an existing authenticated
+  // cookie. A history entry owned by another actor/tenant never restores.
+  const candidate=typeof recordId==="string"?recordId:
+    saved?(saved.tenantId===me.tenantId&&saved.userId===me.userId?String(saved.type)+":"+String(saved.id):""):
+    restoreHint&&!fragment.has("ticket")&&fragment.getAll("record").length===1&&fragment.getAll("workspace").length===1&&
+      fragment.get("workspace")===me.tenantId?fragment.get("record")||"":"";
+
+  const savedPage=restoreHint?history.state?.v79PosNativePage:null;
+  if(savedPage?.tenantId===me.tenantId&&savedPage?.userId===me.userId&&
+     Object.hasOwn(pagePermissions,savedPage.page)&&visibleTabs().some(([id])=>id===savedPage.page))
+    state.page=savedPage.page;
+  if(/^(product|sale):[A-Za-z0-9_-]{1,128}$/.test(candidate)){
+    const [type,id]=candidate.split(":");
+    if(can(type==="product"?"catalogue.read":"sales.read")){
+      state.recordHint={type,id};state.page=type==="product"?"products":"sales";
+    }
+  }
+  rememberRecordHint(state.recordHint,false,true);
   await load();
-  render();
+  if(generation===workspaceGeneration)render();
 }
 if (params.has('ticket')) {
   const ticket = params.get('ticket');
   markHubLaunch();
-  history.replaceState(history.state, "", location.pathname + location.search);
+  rememberRecordHint(null);
   renderConnecting("Verifying your secure Hub launch…");
   fetch('/auth/launch', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ticket }), cache: 'no-store' })
-    .then(async response => { if (!response.ok) throw Error((await response.json().catch(() => ({}))).error || 'Hub launch failed'); return connectCookie(); })
+    .then(async response => { if (!response.ok) throw Error((await response.json().catch(() => ({}))).error || 'Hub launch failed'); const result=await response.json();return connectCookie(result.recordId); })
     .catch(() => { renderHubReconnect(); toast("Open POS from your Hub workspace again.", true); });
 } else {
   renderConnecting("Checking your Hub workspace session…");
-  connectCookie().catch(() => renderUnauthenticated());
+  connectCookie(undefined,true).catch(() => {rememberRecordHint(null);renderUnauthenticated();});
 }
 document.addEventListener("submit", async (event) => {
   event.preventDefault();
@@ -1401,7 +1741,18 @@ document.addEventListener("submit", async (event) => {
     const v = new FormData(form);
     return connect(String(v.get("token") || ""), String(v.get("tenant") || ""));
   }
+  if(form.id==="offline-allocation-form") {
+    if(state.busy)return;
+    const allocations=[...new FormData(form).entries()].filter(([name,value])=>name.startsWith("allocation:")&&Number(value)>0)
+      .map(([name,value])=>({productVariantId:name.slice(11),quantity:Number(value)}));
+    const current=verifiedScope();
+    try {await prepareOfflineCash(allocations);if(current())document.querySelector("#dialog")?.remove();}
+    catch(error){if(current())toast(error.message,true);}
+    return;
+  }
   if (state.busy) return;
+  const formGeneration=workspaceGeneration;
+  const formCurrent=()=>formGeneration===workspaceGeneration;
   state.busy = true;
   const button = form.querySelector("[type=submit]");
   if (button) button.disabled = true;
@@ -1409,6 +1760,42 @@ document.addEventListener("submit", async (event) => {
   try {
     let result;
     switch (form.id) {
+      case "offline-backup-form":
+      case "offline-restore-form": {
+        if (!state.me || state.demo || !can("sales.create")) throw Error("Sign in to the authorised cashier workspace.");
+        const current=verifiedScope(), tenant=state.tenant, user=state.me.userId;
+        const passphrase=String(v.get("passphrase")||"");
+        if(form.id==="offline-backup-form") {
+          if(passphrase!==String(v.get("confirmPassphrase")||"")) throw Error("Passphrases do not match.");
+          const encrypted=await exportCashRecovery(tenant,user,passphrase);
+          if(!current())return;
+          const url=URL.createObjectURL(new Blob([encrypted],{type:"application/json"}));
+          const link=document.createElement("a");link.href=url;link.download="v79-pos-cash-recovery.json";
+          link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+          toast("Encrypted recovery file prepared. Keep it and its passphrase separate.");
+        } else {
+          const file=v.get("recoveryFile");
+          if(!(file instanceof File)||!file.size||file.size>2*1024*1024)throw Error("Select a recovery file up to 2 MB.");
+          const result=await importCashRecovery(tenant,user,passphrase,await file.text(),current);
+          if(!current())return;
+          const pending=await pendingSales(tenant,user);
+          if(!current())return;
+          const registerId=state.selectedRegister;
+          const device=registerId?await getDevice(tenant,registerId):null;
+          if(!current())return;
+          if(state.selectedRegister===registerId)state.offlineDevice=device;
+          state.pendingOffline=pending;
+          toast(`${result.added} restored; ${result.existing} existing references retained. Sync to verify with server.`);
+        }
+        document.querySelector("#dialog")?.remove(); render(); return;
+      }
+      case "offline-form":
+        await saveOfflineCash(Number(v.get("paid")));
+        if(!formCurrent())return;
+        document.querySelector("#dialog")?.close();
+        document.querySelector("#dialog")?.remove();
+        render();
+        return;
       case "warehouse-form":
         result = await api("/v1/locations", {
           method: "POST",
@@ -1724,11 +2111,27 @@ document.addEventListener("submit", async (event) => {
             body: JSON.stringify({ openingFloat: Number(v.get("float")) }),
           },
         );
+        state.lastRegisterClose = null;
         break;
       case "close-form": {
         const r = currentRegister();
+        const tenantId = state.tenant;
+        const userId = state.me?.userId;
+        const sessionId = r?.sessions?.[0]?.id;
+        if (!r || !sessionId || !userId) throw Error("An authorised open register is required.");
+        if (!state.demo) {
+          let pending;
+          try { pending = await hasPendingRegisterSales(tenantId, r.id); }
+          catch {
+            if (state.offlineDevice || state.pendingOffline.length)
+              throw Error("Offline cash storage could not be checked. Reconcile pending sales before closing.");
+          }
+          if (pending) throw Error("This browser holds pending cash sales for this register. Sync or reconcile them before closing.");
+        }
+        if (state.tenant !== tenantId || state.me?.userId !== userId || currentRegister()?.sessions?.[0]?.id !== sessionId)
+          throw Error("Register or workspace changed. Reopen the close form.");
         result = await api(
-          `/v1/register-sessions/${encodeURIComponent(r.sessions[0].id)}/close`,
+          `/v1/register-sessions/${encodeURIComponent(sessionId)}/close`,
           {
             method: "POST",
             body: JSON.stringify({
@@ -1782,16 +2185,20 @@ document.addEventListener("submit", async (event) => {
       default:
         return;
     }
+    if(!formCurrent())return;
     document.querySelector("#dialog")?.close();
     document.querySelector("#dialog")?.remove();
     await load();
+    if(!formCurrent())return;
     render();
     if (form.id !== "checkout-form") toast(form.id === "close-form" ? "Register closed" : "Saved successfully");
   } catch (err) {
-    toast(err.message, true);
+    if(formCurrent())toast(err.message, true);
   } finally {
-    state.busy = false;
-    if (button) button.disabled = false;
+    if(formCurrent()){
+      state.busy = false;
+      if (button) button.disabled = false;
+    }
   }
 });
 root.addEventListener("input", (event) => {
@@ -1804,7 +2211,7 @@ root.addEventListener("input", (event) => {
     search?.setSelectionRange(pos, pos);
   }
 });
-root.addEventListener("change", (event) => {
+root.addEventListener("change", async (event) => {
   if (event.target.id === "report-period") {
     state.reportPeriod = event.target.value;
     loadTrends();
@@ -1824,6 +2231,8 @@ root.addEventListener("change", (event) => {
     state.selectedRegister = event.target.value;
     state.cart = [];
     state.reference = key();
+    try { state.offlineDevice = await getDevice(state.tenant, state.selectedRegister); }
+    catch { state.offlineDevice = null; }
     render();
   }
   if (event.target.id === "return-line-select") {
@@ -1838,7 +2247,10 @@ root.addEventListener("click", async (event) => {
   if (!target) return;
   if (target.dataset.page) {
     if (!Object.hasOwn(pagePermissions, target.dataset.page) || !can(pagePermissions[target.dataset.page])) return;
+    nativeNavigationRevision++;
+    const changed=state.page!==target.dataset.page||!!state.recordHint;
     state.page = target.dataset.page;
+    state.recordHint=null;state.recordSales=[];rememberRecordHint(null,changed&&!!state.me&&!state.demo,true);
     state.search = "";
     render();
     if (state.page === "reports" && !state.demo) await loadTrends();
@@ -1963,7 +2375,7 @@ root.addEventListener("click", async (event) => {
     const variant = variants().find((x) => x.id === id);
     if (
       variant?.trackStock &&
-      Number(balance(id, currentRegister()?.locationId)?.available || 0) <
+      Math.max(Number(balance(id, currentRegister()?.locationId)?.available || 0),offlineAvailableFor(id)) <
         (row?.quantity || 0) + 1
     )
       return toast("Not enough stock available", true);
@@ -1981,7 +2393,7 @@ root.addEventListener("click", async (event) => {
       const variant = variants().find((x) => x.id === id);
       if (
         variant?.trackStock &&
-        Number(balance(id, currentRegister()?.locationId)?.available || 0) <
+        Math.max(Number(balance(id, currentRegister()?.locationId)?.available || 0),offlineAvailableFor(id)) <
           row.quantity + 1
       )
         return toast("Not enough stock available", true);
@@ -2002,22 +2414,33 @@ root.addEventListener("click", async (event) => {
       break;
     }
     case "demo":
+      rememberRecordHint(null);
+      clearWorkspaceData();
       state.demo = true;
       state.me = { roleKey: "OWNER", permissions: ["*"] };
       await load();
       render();
       break;
-    case "signout":
-      if (!state.demo) await fetch('/auth/logout', { method: 'POST', cache: 'no-store' }).catch(() => {});
-      state.token = "";
-      state.me = null;
-      state.demo = false;
-      state.cart = [];
-      state.data = {};
-      state.loadErrors = {};
-      state.lastRegisterClose = null;
+    case "signout": {
+      const live=!state.demo;
+      rememberRecordHint(null);
+      clearWorkspaceData();
       renderUnauthenticated();
+      if(live) await fetch('/auth/logout',{method:'POST',cache:'no-store'}).catch(()=>{});
       break;
+    }
+    case "backup-offline":
+    case "restore-offline": {
+      if(!state.me||state.demo||!can("sales.create")||state.busy)break;
+      const backup=target.dataset.action==="backup-offline";
+      const form=backup?"offline-backup-form":"offline-restore-form";
+      const fields=backup?field("confirmPassphrase","Confirm recovery passphrase","password","","required minlength=16 maxlength=256 autocomplete=off"):
+        '<label>Encrypted recovery file<input name="recoveryFile" type="file" accept=".json,application/json" required></label>';
+      modal(backup?"Export encrypted cash recovery":"Restore encrypted cash recovery",
+        field("passphrase","Recovery passphrase (at least 16 characters)","password","","required minlength=16 maxlength=256 autocomplete=off")+fields,
+        form,backup?"Export encrypted file":"Restore pending sales");
+      break;
+    }
     case "refresh":
       try {
         await load();
@@ -2045,10 +2468,47 @@ root.addEventListener("click", async (event) => {
       state.reference = key();
       render();
       break;
+    case "offline-checkout": {
+      const sameWorkspace=verifiedScope(), registerId=state.selectedRegister, reference=state.reference;
+      try{
+        const device=await getDevice(state.tenant,registerId);
+        if(!sameWorkspace()||state.selectedRegister!==registerId||state.reference!==reference)return;
+        state.offlineDevice=device;
+        if(!device?.snapshot||device.frozen)throw Error("Offline device is unavailable or frozen; reconnect.");
+        // Refresh the shared reservation before showing the cash form. The
+        // atomic queue operation still rechecks it when the receipt is saved.
+        openModal("offline-checkout");
+      }catch(error){if(sameWorkspace())toast(error.message,true);}
+      break;
+    }
     case "checkout":
     case "open-register":
     case "close-register":
       openModal(target.dataset.action);
+      break;
+    case "prepare-offline": {
+      if(state.demo||!state.me||!can("sales.create")||state.busy)break;
+      const register=currentRegister();
+      if(!register?.sessions?.[0])break;
+      if(!can("devices.manage")) {
+        try{await prepareOfflineCash();}catch(error){toast(error.message,true);}
+        break;
+      }
+      const term=state.search.trim().toLowerCase();
+      const eligible=variants().filter(v=>v.trackStock&&!v.requiresExpiry&&!["SERIALIZED","LOT_TRACKED"].includes(v.product.productType)&&
+        (!term||[v.product.name,v.name,v.sku].join(" ").toLowerCase().includes(term))).slice(0,100);
+      const inputs=eligible.map(v=>field("allocation:"+v.id,v.sku+" · "+v.product.name+" (available "+String(balance(v.id,register.locationId)?.available??0)+")","number","","min=0 max=1000000 step=0.0001")).join("");
+      modal("Allocate offline stock",'<div class="field wide notice">Enter only quantities physically set aside for this till. Other tills cannot sell this reserved stock. Existing active allocations are not increased; reconcile them before allocating again. Unlisted or blank quantities are not reserved. Search the catalogue first to narrow the first 100 eligible products.</div>'+inputs,
+        "offline-allocation-form","Prepare offline cash");
+      break;
+    }
+    case "reconcile-offline":
+      try { await reconcileOfflineRegister(); }
+      catch (error) { toast(error.message, true); }
+      break;
+    case "sync-offline":
+      try { await syncOfflineCash(); }
+      catch (error) { toast(error.message, true); }
       break;
     case "recalculate":
       try {

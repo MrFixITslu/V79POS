@@ -4,6 +4,7 @@ import { prisma } from '../../lib/prisma.js';
 import { conflict, notFound } from '../../lib/errors.js';
 import { requirePermission } from '../auth/context.js';
 import { writeAudit } from '../../lib/audit.js';
+import {config} from '../../lib/config.js';
 
 const membershipSchema = z.object({
   userId: z.string().min(1),
@@ -18,7 +19,9 @@ export async function teamRoutes(app: FastifyInstance) {
     roleKey: request.auth.roleKey,
     permissions: [...request.auth.permissions],
     locationIds: [...request.auth.locationIds],
-    allLocations: request.auth.allLocations
+    allLocations: request.auth.allLocations,
+    coldRestartEnabled:config.V79_POS_COLD_RESTART_ENABLED==='1',
+    lostDeviceRecoveryEnabled:config.V79_POS_LOST_DEVICE_RECOVERY_ENABLED==='1'
   }));
 
   app.get('/v1/team', { preHandler: requirePermission('team.read') }, async request => {

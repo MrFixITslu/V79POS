@@ -1,0 +1,44 @@
+{
+  "status": "LOCAL_RECONCILIATION_CANDIDATE_NOT_ACCEPTED",
+  "main": "f3afbb2e47101acd8dce0a391b5c4891111ea421",
+  "recovered_source": "f3e04ff9eac595f09f4f04e43c0f163b00cfa0e5",
+  "recovered_tree": "d2eda88fd31346d472893cf8944bb9524562f93c",
+  "imported_paths": [
+    "Dockerfile",
+    "apps/api/public/app.js",
+    "apps/api/src/lib/config.ts",
+    "apps/api/src/lib/hubSessionStatus.test.ts",
+    "apps/api/src/lib/hubSessionStatus.ts",
+    "apps/api/src/lib/platform-signature.test.ts",
+    "apps/api/src/lib/platform-signature.ts",
+    "apps/api/src/modules/auth/plugin.ts",
+    "apps/api/src/modules/auth/posBoundSessionRuntime.test.ts",
+    "apps/api/src/modules/inventory/costing.test.ts",
+    "apps/api/src/modules/inventory/costing.ts",
+    "apps/api/src/modules/inventory/tiquetJobStock.postgres.qa.test.ts",
+    "apps/api/src/modules/inventory/tiquetJobStock.ts",
+    "apps/api/src/modules/inventory/tiquetJobStockRoutes.ts",
+    "apps/api/src/modules/inventory/transferCostLineage.ts",
+    "apps/api/src/modules/inventory/transfers.ts",
+    "apps/api/src/modules/platform/organization-name-sync.postgres.qa.test.ts",
+    "apps/api/src/modules/platform/routes.ts",
+    "apps/api/src/modules/technician/routes.ts",
+    "apps/api/src/server.ts",
+    "dashboard-events/dashboard-producer.mjs",
+    "dashboard-events/postgres-dashboard-outbox.d.mts",
+    "dashboard-events/postgres-dashboard-outbox.mjs",
+    "prisma/migrations/20261125034000_job_stock_receipts/migration.sql",
+    "prisma/migrations/20261125093600_verified_transfer_cost_allocations/migration.sql",
+    "scripts/pos-ui-stock-count-regression.test.mjs"
+  ],
+  "preserved_main_only_paths": [
+    ".env.example",
+    ".env.production.example"
+  ],
+  "limitations": [
+    "Unrelated histories; exact file reconciliation, not Git merge",
+    "Live full-image provenance incomplete; recovered source must be validated",
+    "No migrations against existing databases",
+    "No remote publication or deployment"
+  ]
+}
