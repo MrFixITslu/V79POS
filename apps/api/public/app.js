@@ -892,7 +892,7 @@ function products() {
         ? `<button class="btn primary" data-modal="product">+ Add product</button>`
         : "",
     ) +
-    (focused?'<div class="notice">Selected catalogue record. <button class="btn compact" data-page="products">Show all products</button></div>':"")+
+    (focused?'<div class="notice">Selected catalogue record. '+(rows.length?'<a class="btn compact" href="'+h(location.pathname+location.search+location.hash)+'" target="_blank" rel="noopener noreferrer">Open record in new tab</a> ':"")+'<button class="btn compact" data-page="products">Show all products</button></div>':"")+
     `<section class="card section">${rows.length ? table(["Product", "SKU", "Category", "Price", "Stock"], rows) : empty(focused?"Requested product is unavailable.":"No products yet. Add your first product to start selling.")}</section>`
   );
 }
@@ -1025,7 +1025,7 @@ function sales() {
       "Recent transactions and payment methods",
       `<button class="btn primary" data-page="register">+ New sale</button>`,
     ) +
-    (focused?'<div class="notice">Selected sale (read-only). <button class="btn compact" data-page="sales">Show recent sales</button></div>':"")+
+    (focused?'<div class="notice">Selected sale (read-only). '+(rows.length?'<a class="btn compact" href="'+h(location.pathname+location.search+location.hash)+'" target="_blank" rel="noopener noreferrer">Open record in new tab</a> ':"")+'<button class="btn compact" data-page="sales">Show recent sales</button></div>':"")+
     `<section class="card section">${rows.length ? table(["Sale", "Customer", "Payment", "Status", "Total", "Actions"], rows) : empty(focused?"Requested sale is unavailable.":"No sales to display.")}</section>`
   );
 }
@@ -1655,7 +1655,11 @@ function rememberRecordHint(hint){
   delete next.v79PosRecordHint;
   if(hint&&state.me?.userId&&state.tenant&&!state.demo)
     next.v79PosRecordHint={tenantId:state.tenant,userId:state.me.userId,type:hint.type,id:hint.id};
-  history.replaceState(next,"",location.pathname+location.search);
+  // A native record locator is not a launch credential. Keep it in the
+  // fragment (never sent to a server or referrer) and bind it to the tenant.
+  const fragment=hint&&state.me?.userId&&state.tenant&&!state.demo
+    ? "#"+new URLSearchParams({record:hint.type+":"+hint.id,workspace:state.tenant}).toString():"";
+  history.replaceState(next,"",location.pathname+location.search+fragment);
 }
 async function connectCookie(recordId,restoreHint=false) {
   clearWorkspaceData();
@@ -1665,8 +1669,14 @@ async function connectCookie(recordId,restoreHint=false) {
   state.me=me;
   state.tenant = state.me.tenantId;
   const saved=restoreHint?history.state?.v79PosRecordHint:null;
+  const fragment=new URLSearchParams(location.hash.replace(/^#/,""));
+  // A new tab may reopen a native locator with an existing authenticated
+  // cookie. A history entry owned by another actor/tenant never restores.
   const candidate=typeof recordId==="string"?recordId:
-    saved&&saved.tenantId===me.tenantId&&saved.userId===me.userId?String(saved.type)+":"+String(saved.id):"";
+    saved?(saved.tenantId===me.tenantId&&saved.userId===me.userId?String(saved.type)+":"+String(saved.id):""):
+    restoreHint&&!fragment.has("ticket")&&fragment.getAll("record").length===1&&fragment.getAll("workspace").length===1&&
+      fragment.get("workspace")===me.tenantId?fragment.get("record")||"":"";
+
   if(/^(product|sale):[A-Za-z0-9_-]{1,128}$/.test(candidate)){
     const [type,id]=candidate.split(":");
     if(can(type==="product"?"catalogue.read":"sales.read")){

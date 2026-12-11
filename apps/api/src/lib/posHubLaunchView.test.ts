@@ -9,7 +9,7 @@ const end = source.indexOf('document.addEventListener("submit"', start);
 const bootstrap = source.slice(start, end);
 if (!helpers.includes("markHubLaunch") || !bootstrap.includes("connectCookie")) throw Error("POS auth bootstrap missing");
 
-type Setup = { hash?: string; marked?: boolean; hasSession?: boolean; exchangeOk?: boolean; opener?: boolean; recordId?: string; savedHint?: unknown; userId?: string };
+type Setup = { hash?: string; marked?: boolean; hasSession?: boolean; exchangeOk?: boolean; opener?: boolean; recordId?: string; savedHint?: unknown; userId?: string; permissions?: string[] };
 function startPos(config: Setup = {}) {
   const calls: string[] = [];
   const root = { innerHTML: "" };
@@ -30,7 +30,7 @@ function startPos(config: Setup = {}) {
   const context = {
     root, state, location, history, URLSearchParams, workspaceGeneration:0,
     clearWorkspaceData(){state.recordHint=null;state.page="overview";state.me=null;state.tenant="";},
-    can(permission:string){return ["catalogue.read","sales.read"].includes(permission);},
+    can(permission:string){return (config.permissions??["catalogue.read","sales.read"]).includes(permission);},
     sessionStorage: {
       setItem(key: string, value: string) { store.set(key, value); },
       getItem(key: string) { return store.get(key) ?? null; },
@@ -120,4 +120,17 @@ it("restores record hint only under exact verified cashier and workspace",async(
 it("new launch replaces rather than reuses prior record hint",async()=>{
   const pos=startPos({hash:"#ticket=synthetic-ticket",recordId:"product:variant-1",savedHint:{tenantId:"isolated-tenant",userId:"cashier-a",type:"sale",id:"old"}});
   await settle();expect(pos.state.recordHint).toEqual({type:"product",id:"variant-1"});expect(pos.history.state.v79PosRecordHint.id).toBe("variant-1");
+});
+
+it("reopens a native scoped record locator only after verified session and permission",async()=>{
+ const hash="#record=sale%3Asale-123&workspace=isolated-tenant";
+ const allowed=startPos({hash,hasSession:true});await settle();
+ expect(allowed.state.recordHint).toEqual({type:"sale",id:"sale-123"});
+ expect(allowed.history.url).toContain("workspace=isolated-tenant");
+ const wrong=startPos({hash:"#record=sale%3Asale-123&workspace=other-tenant",hasSession:true});await settle();
+ expect(wrong.state.recordHint).toBeNull();expect(wrong.history.url).toBe("/");
+ const denied=startPos({hash,hasSession:true,permissions:["catalogue.read"]});await settle();
+ expect(denied.state.recordHint).toBeNull();
+ const expired=startPos({hash,hasSession:false});await settle();
+ expect(expired.state.recordHint).toBeNull();expect(expired.history.url).toBe("/");
 });
