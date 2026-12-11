@@ -70,8 +70,12 @@ async function responseText(response:Response){
  try{for(;;){const r=await reader.read();if(r.done)break;total+=r.value.byteLength;if(total>16384){await reader.cancel();throw Error('ACK_TOO_LARGE')}chunks.push(r.value)}}finally{reader.releaseLock()}
  return Buffer.concat(chunks).toString('utf8');
 }
+type RetailTransport=(url:string,request:RequestInit)=>Promise<Response>;
+async function productionRetailTransport(url:string,request:RequestInit){await assertSafeWebhookUrl(url);return fetch(url,request)}
 let retailCursor=0;
-export async function processRetailDeliveryBatch(limit=8){
+// The worker always uses the production default. Only a direct synthetic
+// test caller may inject a transport; no request or env controls this seam.
+export async function processRetailDeliveryBatch(limit=8,transport:RetailTransport=productionRetailTransport){
  let attempted=0,delivered=0,failed=0;
  const tenants=[...configurations.values()];
  const ordered=tenants.slice(retailCursor).concat(tenants.slice(0,retailCursor));
@@ -86,8 +90,7 @@ export async function processRetailDeliveryBatch(limit=8){
    try{
     const e=JSON.parse(row.payload) as RetailEvent;
     if(e.tenantId!==c.tenantId||e.eventId!==row.event_id||digest(row.payload)!==row.sha256||!(recipient==='ffpro-retail'?['pos.retail.sale.v1','pos.retail.refund.v1']:['pos.retail.daily-summary.v1']).includes(e.kind))throw Error('PAYLOAD_INTEGRITY');
-    await assertSafeWebhookUrl(dest.url);
-    const response=await fetch(dest.url,{method:'POST',redirect:'error',signal:AbortSignal.timeout(8000),headers:{'content-type':'application/json','x-v79-event-id':e.eventId,'x-v79-signature':sign(row.payload,dest.secret)},body:row.payload});
+    const response=await transport(dest.url,{method:'POST',redirect:'error',signal:AbortSignal.timeout(8000),headers:{'content-type':'application/json','x-v79-event-id':e.eventId,'x-v79-signature':sign(row.payload,dest.secret)},body:row.payload});
     if(!response.ok)throw Error('DESTINATION_REJECTED');
     const ack=JSON.parse(await responseText(response)),signature=response.headers.get('x-v79-retail-ack-signature');
     if(!verifyAcknowledgement(row.payload,e,recipient,ack,signature,dest.secret))throw Error('ACK_UNVERIFIED');
