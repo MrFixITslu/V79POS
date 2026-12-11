@@ -1649,18 +1649,49 @@ window.addEventListener("message", (event) => {
 if (window.opener)
   window.opener.postMessage({ type: "v79-pos-ready" }, hubOrigin);
 const params = new URLSearchParams(location.hash.replace(/^#/, ""));
-function rememberRecordHint(hint){
+let nativeNavigationRevision=0;
+function rememberRecordHint(hint,push=false){
   const prior=history.state&&typeof history.state==="object"?history.state:{};
   const next={...prior};
-  delete next.v79PosRecordHint;
+  delete next.v79PosRecordHint;delete next.v79PosNativePage;
+  if(state.me?.userId&&state.tenant&&!state.demo)
+    next.v79PosNativePage={tenantId:state.tenant,userId:state.me.userId,page:state.page};
   if(hint&&state.me?.userId&&state.tenant&&!state.demo)
     next.v79PosRecordHint={tenantId:state.tenant,userId:state.me.userId,type:hint.type,id:hint.id};
   // A native record locator is not a launch credential. Keep it in the
   // fragment (never sent to a server or referrer) and bind it to the tenant.
   const fragment=hint&&state.me?.userId&&state.tenant&&!state.demo
     ? "#"+new URLSearchParams({record:hint.type+":"+hint.id,workspace:state.tenant}).toString():"";
-  history.replaceState(next,"",location.pathname+location.search+fragment);
+  history[push?"pushState":"replaceState"](next,"",location.pathname+location.search+fragment);
 }
+async function restoreNativeHistory(){
+  const revision=++nativeNavigationRevision;
+  if(!state.me||state.demo)return;
+  if(state.busy||document.querySelector("#dialog")||state.cart.length){
+    rememberRecordHint(state.recordHint);
+    toast("Finish the active checkout or close the form before using browser history.",true);return;
+  }
+  const current=verifiedScope(),target=history.state?.v79PosNativePage,hint=history.state?.v79PosRecordHint;
+  try{
+    const me=await api("/v1/me");
+    if(!current()||revision!==nativeNavigationRevision)return;
+    if(me.userId!==state.me.userId||me.tenantId!==state.tenant){
+      clearWorkspaceData();rememberRecordHint(null);renderUnauthenticated();return;
+    }
+    if(state.busy||document.querySelector("#dialog")||state.cart.length){rememberRecordHint(state.recordHint);return;}
+    state.me=me;
+    const exact=target?.tenantId===me.tenantId&&target?.userId===me.userId;
+    const page=exact&&Object.hasOwn(pagePermissions,target.page)&&visibleTabs().some(([id])=>id===target.page)?target.page:visibleTabs()[0]?.[0]||"overview";
+    const validHint=exact&&hint?.tenantId===me.tenantId&&hint?.userId===me.userId&&
+      /^(product|sale):[A-Za-z0-9_-]{1,128}$/.test(hint.type+":"+hint.id)&&
+      page===(hint.type==="product"?"products":"sales");
+    state.page=page;state.recordHint=validHint?{type:hint.type,id:hint.id}:null;state.recordSales=[];state.search="";
+    rememberRecordHint(state.recordHint);render();
+    await load();
+    if(current()&&revision===nativeNavigationRevision){render();if(page==="reports")await loadTrends();}
+  }catch(error){if(current()&&revision===nativeNavigationRevision){rememberRecordHint(state.recordHint);toast("History view unavailable. Reconnect or refresh.",true);}}
+}
+window.addEventListener("popstate",()=>void restoreNativeHistory());
 async function connectCookie(recordId,restoreHint=false) {
   clearWorkspaceData();
   const generation=workspaceGeneration;
@@ -1677,6 +1708,10 @@ async function connectCookie(recordId,restoreHint=false) {
     restoreHint&&!fragment.has("ticket")&&fragment.getAll("record").length===1&&fragment.getAll("workspace").length===1&&
       fragment.get("workspace")===me.tenantId?fragment.get("record")||"":"";
 
+  const savedPage=restoreHint?history.state?.v79PosNativePage:null;
+  if(savedPage?.tenantId===me.tenantId&&savedPage?.userId===me.userId&&
+     Object.hasOwn(pagePermissions,savedPage.page)&&visibleTabs().some(([id])=>id===savedPage.page))
+    state.page=savedPage.page;
   if(/^(product|sale):[A-Za-z0-9_-]{1,128}$/.test(candidate)){
     const [type,id]=candidate.split(":");
     if(can(type==="product"?"catalogue.read":"sales.read")){
@@ -2212,8 +2247,10 @@ root.addEventListener("click", async (event) => {
   if (!target) return;
   if (target.dataset.page) {
     if (!Object.hasOwn(pagePermissions, target.dataset.page) || !can(pagePermissions[target.dataset.page])) return;
+    nativeNavigationRevision++;
+    const changed=state.page!==target.dataset.page||!!state.recordHint;
     state.page = target.dataset.page;
-    state.recordHint=null;state.recordSales=[];rememberRecordHint(null);
+    state.recordHint=null;state.recordSales=[];rememberRecordHint(null,changed&&!!state.me&&!state.demo);
     state.search = "";
     render();
     if (state.page === "reports" && !state.demo) await loadTrends();
