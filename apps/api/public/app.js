@@ -1650,11 +1650,11 @@ if (window.opener)
   window.opener.postMessage({ type: "v79-pos-ready" }, hubOrigin);
 const params = new URLSearchParams(location.hash.replace(/^#/, ""));
 let nativeNavigationRevision=0;
-function rememberRecordHint(hint,push=false){
+function rememberRecordHint(hint,push=false,keepPage=!!hint||push){
   const prior=history.state&&typeof history.state==="object"?history.state:{};
   const next={...prior};
   delete next.v79PosRecordHint;delete next.v79PosNativePage;
-  if(state.me?.userId&&state.tenant&&!state.demo)
+  if(keepPage&&state.me?.userId&&state.tenant&&!state.demo)
     next.v79PosNativePage={tenantId:state.tenant,userId:state.me.userId,page:state.page};
   if(hint&&state.me?.userId&&state.tenant&&!state.demo)
     next.v79PosRecordHint={tenantId:state.tenant,userId:state.me.userId,type:hint.type,id:hint.id};
@@ -1668,7 +1668,7 @@ async function restoreNativeHistory(){
   const revision=++nativeNavigationRevision;
   if(!state.me||state.demo)return;
   if(state.busy||document.querySelector("#dialog")||state.cart.length){
-    rememberRecordHint(state.recordHint);
+    rememberRecordHint(state.recordHint,false,true);
     toast("Finish the active checkout or close the form before using browser history.",true);return;
   }
   const current=verifiedScope(),target=history.state?.v79PosNativePage,hint=history.state?.v79PosRecordHint;
@@ -1678,7 +1678,7 @@ async function restoreNativeHistory(){
     if(me.userId!==state.me.userId||me.tenantId!==state.tenant){
       clearWorkspaceData();rememberRecordHint(null);renderUnauthenticated();return;
     }
-    if(state.busy||document.querySelector("#dialog")||state.cart.length){rememberRecordHint(state.recordHint);return;}
+    if(state.busy||document.querySelector("#dialog")||state.cart.length){rememberRecordHint(state.recordHint,false,true);return;}
     state.me=me;
     const exact=target?.tenantId===me.tenantId&&target?.userId===me.userId;
     const page=exact&&Object.hasOwn(pagePermissions,target.page)&&visibleTabs().some(([id])=>id===target.page)?target.page:visibleTabs()[0]?.[0]||"overview";
@@ -1686,10 +1686,10 @@ async function restoreNativeHistory(){
       /^(product|sale):[A-Za-z0-9_-]{1,128}$/.test(hint.type+":"+hint.id)&&
       page===(hint.type==="product"?"products":"sales");
     state.page=page;state.recordHint=validHint?{type:hint.type,id:hint.id}:null;state.recordSales=[];state.search="";
-    rememberRecordHint(state.recordHint);render();
+    rememberRecordHint(state.recordHint,false,true);render();
     await load();
     if(current()&&revision===nativeNavigationRevision){render();if(page==="reports")await loadTrends();}
-  }catch(error){if(current()&&revision===nativeNavigationRevision){rememberRecordHint(state.recordHint);toast("History view unavailable. Reconnect or refresh.",true);}}
+  }catch(error){if(current()&&revision===nativeNavigationRevision){rememberRecordHint(state.recordHint,false,true);toast("History view unavailable. Reconnect or refresh.",true);}}
 }
 window.addEventListener("popstate",()=>void restoreNativeHistory());
 async function connectCookie(recordId,restoreHint=false) {
@@ -1718,7 +1718,7 @@ async function connectCookie(recordId,restoreHint=false) {
       state.recordHint={type,id};state.page=type==="product"?"products":"sales";
     }
   }
-  rememberRecordHint(state.recordHint);
+  rememberRecordHint(state.recordHint,false,true);
   await load();
   if(generation===workspaceGeneration)render();
 }
@@ -2250,7 +2250,7 @@ root.addEventListener("click", async (event) => {
     nativeNavigationRevision++;
     const changed=state.page!==target.dataset.page||!!state.recordHint;
     state.page = target.dataset.page;
-    state.recordHint=null;state.recordSales=[];rememberRecordHint(null,changed&&!!state.me&&!state.demo);
+    state.recordHint=null;state.recordSales=[];rememberRecordHint(null,changed&&!!state.me&&!state.demo,true);
     state.search = "";
     render();
     if (state.page === "reports" && !state.demo) await loadTrends();

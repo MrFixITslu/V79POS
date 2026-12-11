@@ -23,13 +23,18 @@ function startPos(config: Setup = {}) {
     },
   };
   const location = { hash: config.hash ?? "", pathname: "/", search: "" };
-  const state = { token: "", demo: false, me: null, tenant: "",recordHint:null,page:"overview" };
+  const state = { token: "", demo: false, me: null, tenant: "",recordHint:null,page:"overview",cart:[],busy:false,recordSales:[],search:"" };
   const opener = config.opener ? { postMessage() {} } : null;
   const handlers: Record<string, (event: any) => void> = {};
   let activeSession = config.hasSession ?? false;
   const context = {
     root, state, location, history, URLSearchParams, workspaceGeneration:0,
     clearWorkspaceData(){state.recordHint=null;state.page="overview";state.me=null;state.tenant="";},
+    document:{querySelector(){return null;}},
+    pagePermissions:{overview:"reports.read",products:"catalogue.read",sales:"sales.read"},
+    visibleTabs(){return [["overview"],["products"],["sales"]];},
+    verifiedScope(){const me=state.me,tenant=state.tenant;return ()=>state.me===me||state.tenant===tenant&&!!state.me;},
+    async loadTrends(){},
     can(permission:string){return (config.permissions??["catalogue.read","sales.read"]).includes(permission);},
     sessionStorage: {
       setItem(key: string, value: string) { store.set(key, value); },
@@ -133,4 +138,14 @@ it("reopens a native scoped record locator only after verified session and permi
  expect(denied.state.recordHint).toBeNull();
  const expired=startPos({hash,hasSession:false});await settle();
  expect(expired.state.recordHint).toBeNull();expect(expired.history.url).toBe("/");
+});
+
+it("restores an authorised history entry and rejects another workspace's entry",async()=>{
+ const pos=startPos({hasSession:true});await settle();
+ pos.history.state={v79PosNativePage:{tenantId:"isolated-tenant",userId:"cashier-a",page:"sales"},v79PosRecordHint:{tenantId:"isolated-tenant",userId:"cashier-a",type:"sale",id:"sale-123"}};
+ pos.handlers.popstate({});await settle();
+ expect(pos.state.page).toBe("sales");expect(pos.state.recordHint).toEqual({type:"sale",id:"sale-123"});
+ pos.history.state={v79PosNativePage:{tenantId:"other-tenant",userId:"cashier-a",page:"sales"},v79PosRecordHint:{tenantId:"other-tenant",userId:"cashier-a",type:"sale",id:"foreign"}};
+ pos.handlers.popstate({});await settle();
+ expect(pos.state.page).toBe("overview");expect(pos.state.recordHint).toBeNull();
 });
