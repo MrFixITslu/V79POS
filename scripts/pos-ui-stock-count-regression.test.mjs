@@ -8,6 +8,7 @@ const filename=process.env.POS_UI_FILE||path.resolve('apps/api/public/app.js');
 const source=fs.readFileSync(filename,'utf8');
 const loader=source.slice(source.indexOf('function normalizeLoadedData('),source.indexOf('function field('));
 const stockView=source.slice(source.indexOf('function stockControl()'),source.indexOf('function customers()'));
+const scope=source.slice(source.indexOf('function verifiedScope()'),source.indexOf('let toastTimer;'));
 const currency=source.slice(source.indexOf('const cash ='),source.indexOf('const date ='));
 const paths={
  '/v1/team':'members','/v1/products':'products','/v1/registers':'registers','/v1/inventory':'inventory','/v1/locations':'locations',
@@ -15,14 +16,15 @@ const paths={
  '/v1/suppliers':'suppliers','/v1/purchase-orders':'purchaseOrders','/v1/replenishment':'recommendations'};
 
 function setup({allowed=true,counts={counts:[]},responses={}}={}){
- const messages=[],requests=[],state={demo:false,me:{roleKey:'owner'},data:{},selectedRegister:'',lastRegisterClose:null};
- const context=vm.createContext({state,Intl,Error,Array,Number,String,
+ const messages=[],requests=[],state={demo:false,tenant:'fixture-tenant',me:{roleKey:'owner',userId:'fixture-cashier'},data:{},selectedRegister:'',lastRegisterClose:null};
+ const context=vm.createContext({state,Intl,Error,Array,Number,String,workspaceGeneration:0,
+  getDevice:async()=>null,pendingSales:async()=>[],
   can:()=>allowed,toast:message=>messages.push(message),h:value=>String(value??''),date:()=>'',
   header:()=>'',badge:x=>x,empty:x=>x,needs:()=>'',table:(_headers,rows)=>rows.join(''),
   api:async url=>{requests.push(url);if(Object.hasOwn(responses,url))return responses[url];if(url==='/v1/stock-counts')return counts;
    if(url==='/v1/reports/dashboard')return {sales:{netRevenue:0}};
    return {[paths[url.split('?')[0]]]:[]};},demoData:()=>({})});
- vm.runInContext(currency+loader+stockView+source.slice(source.indexOf('function currentRegister()'),source.indexOf('function totals()')),context);
+ vm.runInContext(currency+scope+loader+stockView+source.slice(source.indexOf('function currentRegister()'),source.indexOf('function totals()')),context);
  return {context,state,messages,requests};
 }
 
@@ -92,4 +94,13 @@ test('previous closed-session receipt is hidden on access loss and cleared in de
  assert.equal(vm.runInContext('registerCloseReconciliation({id:"reg-1",sessions:[]})',y.context),'');
  await vm.runInContext('load()',y.context);
  assert.equal(y.state.lastRegisterClose,null);
+});
+
+test('stale workspace load cannot apply counts after session generation changes',async()=>{
+ const x=setup({counts:{counts:[{id:'fixture-old',number:'OLD'}]}});
+ x.state.data.stockCounts=[{id:'fixture-current'}];
+ const loading=vm.runInContext('load()',x.context);
+ x.context.workspaceGeneration++;
+ await loading;
+ assert.equal(x.state.data.stockCounts[0].id,'fixture-current');
 });
