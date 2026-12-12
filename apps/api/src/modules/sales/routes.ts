@@ -1,3 +1,4 @@
+import { refundIncrement, validateReturnLines } from './refundIncrement.js';
 import {captureRetailSale,captureRetailRefund} from '../../lib/retail-integration.js';
 import type { FastifyInstance } from 'fastify';
 import { InventoryMovementType, PaymentMethod, PaymentStatus, Prisma, SaleStatus } from '@prisma/client';
@@ -422,6 +423,28 @@ export async function salesRoutes(app: FastifyInstance) {
     });
   });
 
+  // Quotes never authorise payment. Recalculate under the write transaction below.
+  app.post('/v1/sales/:id/return-quote', { preHandler: requirePermission('sales.refund') }, async request => {
+    const { id } = z.object({ id: z.string() }).parse(request.params);
+    const { saleLineId, quantity } = z.object({
+      saleLineId: z.string().min(1), quantity: z.number().positive().finite(),
+    }).parse(request.body);
+    const sale = await prisma.sale.findFirst({
+      where: { id, tenantId: request.auth.tenantId, status: { in: [SaleStatus.COMPLETED, SaleStatus.PARTIALLY_REFUNDED] } },
+      select: { locationId: true, lines: { where: { id: saleLineId }, select: { quantity: true, lineTotal: true } } },
+    });
+    if (!sale || !sale.lines[0]) throw notFound('Completed sale line not found');
+    assertLocationAccess(request, sale.locationId);
+    const prior = await prisma.saleReturnLine.aggregate({
+      where: { saleLineId, saleReturn: { status: 'COMPLETED', tenantId: request.auth.tenantId, saleId: id } },
+      _sum: { quantity: true, refundAmount: true },
+    });
+    const line = sale.lines[0];
+    const amount = refundIncrement(line.lineTotal, line.quantity, prior._sum.quantity ?? new Prisma.Decimal(0),
+      prior._sum.refundAmount ?? new Prisma.Decimal(0), new Prisma.Decimal(quantity));
+    return { amount: amount.toFixed(2) };
+  });
+
   app.post('/v1/sales/:id/returns', { preHandler: requirePermission('sales.refund') }, async request => {
     const { id } = z.object({ id: z.string() }).parse(request.params);
     const body = z.object({
@@ -429,10 +452,10 @@ export async function salesRoutes(app: FastifyInstance) {
       lines: z.array(z.object({ saleLineId: z.string().min(1), quantity: z.coerce.number().positive(), restock: z.boolean().default(true), lotAllocations:z.array(z.object({lotId:z.string(),quantity:z.coerce.number().positive()})).default([]), serialNumberIds:z.array(z.string()).default([]) })).min(1),
       refunds: z.array(z.object({
         method: z.enum(['CASH', 'CARD', 'EXTERNAL_TERMINAL', 'BANK_TRANSFER', 'MOBILE_WALLET', 'STORE_CREDIT', 'GIFT_CARD', 'LOYALTY_POINTS', 'OTHER']),
-        amount: z.coerce.number().positive(),
+        amount: z.coerce.number().positive().finite().refine(n => new Prisma.Decimal(n).decimalPlaces() <= 2, 'Refund payments must be in whole cents'),
         provider: z.string().max(100).optional(),
         providerRef: z.string().max(200).optional()
-      })).min(1)
+      }))
     }).parse(request.body);
 
     return serializable(async tx => {
@@ -442,7 +465,7 @@ export async function salesRoutes(app: FastifyInstance) {
       });
       if (!sale) throw notFound('Completed sale not found');
       assertLocationAccess(request, sale.locationId);
-      if(new Set(body.lines.map(line=>line.saleLineId)).size!==body.lines.length)throw conflict('Return lines must be unique');
+      validateReturnLines(body.lines);
       const lineMap = new Map(sale.lines.map(line => [line.id, line]));
       const prepared = [];
       let refundTotal = new Prisma.Decimal(0);
@@ -451,7 +474,7 @@ export async function salesRoutes(app: FastifyInstance) {
         if (!line) throw conflict('Return line does not belong to this sale');
         const prior = await tx.saleReturnLine.aggregate({
           where: { saleLineId: line.id, saleReturn: { status: 'COMPLETED' } },
-          _sum: { quantity: true }
+          _sum: { quantity: true, refundAmount: true }
         });
         const alreadyReturned = prior._sum.quantity ?? new Prisma.Decimal(0);
         const qty = new Prisma.Decimal(input.quantity);
@@ -468,7 +491,7 @@ export async function salesRoutes(app: FastifyInstance) {
           const soldLots=new Map(line.lotAllocations.map(a=>[a.lotId,a.quantity]));
           for(const allocation of input.lotAllocations){const sold=soldLots.get(allocation.lotId);if(!sold) throw conflict('Returned lot was not sold on this line');const priorLot=await tx.saleReturnLotAllocation.aggregate({where:{lotId:allocation.lotId,returnLine:{saleLineId:line.id}},_sum:{quantity:true}});if((priorLot._sum.quantity??new Prisma.Decimal(0)).plus(allocation.quantity).gt(sold)) throw conflict('Return quantity exceeds quantity sold from this lot');}
         } else if (input.lotAllocations.length) throw conflict('Lot allocations supplied for a non-lot return');
-        const amount = line.lineTotal.div(line.quantity).mul(qty).toDecimalPlaces(2);
+        const amount = refundIncrement(line.lineTotal, line.quantity, alreadyReturned, prior._sum.refundAmount ?? new Prisma.Decimal(0), qty);
         refundTotal = refundTotal.plus(amount);
         prepared.push({ input, line, qty, amount });
       }

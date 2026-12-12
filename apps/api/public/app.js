@@ -2078,8 +2078,13 @@ document.addEventListener("submit", async (event) => {
         if (isSerialized && qty !== 1) throw Error("Serialized returns must be processed one unit at a time.");
         const method = String(v.get("method"));
         const providerRef = String(v.get("providerRef") || "").trim();
-        if (!["CASH","STORE_CREDIT"].includes(method) && !providerRef) throw Error("An external refund reference is required for this method.");
-        const refundAmount = round((Number(line.lineTotal) / Number(line.quantity)) * qty);
+        const quote = await api(`/v1/sales/${encodeURIComponent(sale.id)}/return-quote`, {
+          method: "POST", body: JSON.stringify({ saleLineId: line.id, quantity: qty })
+        });
+        if (typeof quote.amount !== "string" || !/^[0-9]+[.][0-9]{2}$/.test(quote.amount)) throw Error("Invalid refund quote.");
+        const refundAmount = Number(quote.amount);
+        if (refundAmount > 0 && !["CASH","STORE_CREDIT"].includes(method) && !providerRef) throw Error("An external refund reference is required for this method.");
+        if (!window.confirm(`Confirm return with refund of ${cash(refundAmount)}?`)) return;
         result = await api(`/v1/sales/${encodeURIComponent(sale.id)}/returns`, {
           method: "POST",
           body: JSON.stringify({
@@ -2091,7 +2096,7 @@ document.addEventListener("submit", async (event) => {
               lotAllocations: requiresLot ? [{ lotId: String(v.get("lotId")), quantity: qty }] : [],
               serialNumberIds: isSerialized ? [String(v.get("serialId"))] : []
             }],
-            refunds: [{
+            refunds: refundAmount === 0 ? [] : [{
               method,
               amount: refundAmount,
               ...(providerRef ? { providerRef } : {})
