@@ -1,0 +1,121 @@
+name: V79 exact-SHA image delivery
+
+# Separate release control. Existing CI and deployment hold remain unchanged.
+# Pull request checks never publish; a manual dispatch on main can publish only
+# the explicitly approved and scanned source commit, with no production access.
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/v79-exact-sha-image.yml']
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: 'Full approved application commit SHA'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: v79-exact-image-delivery
+  cancel-in-progress: false
+
+jobs:
+  verify-image:
+    if: github.event_name == 'workflow_dispatch' || (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'review/exact-sha-image-delivery-20261213')
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    permissions:
+      contents: read
+      packages: write
+    env:
+      APPROVED_SHA: 'c7ee138912c4a10ec7b21e426e5efd081473508a'
+      REQUESTED_SHA: ${{ inputs.source_sha }}
+      SCANNER: ghcr.io/aquasecurity/trivy@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb
+    steps:
+      - name: Require exact approved source and manual main dispatch
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            test "$GITHUB_REF" = refs/heads/main
+            test "$REQUESTED_SHA" = "$APPROVED_SHA"
+          fi
+
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ env.APPROVED_SHA }}
+          persist-credentials: false
+          path: candidate
+
+      - name: Verify checkout and reject tracked private runtime material
+        working-directory: candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$APPROVED_SHA"
+          git ls-files -z | python3 -c 'import sys,re; p=sys.stdin.buffer.read().decode().split("\0"); bad=[f for f in p if re.search(r"(^|/)(?:\.env(?:\.[^/]+)?|id_ed25519|id_rsa|[^/]+\.(?:pem|key|p12|pfx|sqlite3?|db|dump|sql\.gz))$",f,re.I) and not f.endswith((".example",".sample",".template"))]; sys.exit("Tracked sensitive file pattern detected" if bad else 0)'
+          git ls-files -z -- data uploads logs backups | python3 -c 'import sys; sys.exit("Tracked runtime data detected" if any(x and not x.endswith(b"/.gitkeep") for x in sys.stdin.buffer.read().split(b"\0")) else 0)'
+
+      - name: Scan entire candidate for secrets
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/scan"
+          docker pull "$SCANNER"
+          if ! docker run --rm --network none -v "$PWD/candidate:/src:ro" -v "$RUNNER_TEMP/scan:/reports" "$SCANNER" fs --scanners secret --skip-dirs /src/.git --exit-code 1 --format json --output /reports/source.json /src >"$RUNNER_TEMP/source-scan.log" 2>&1; then
+            echo "::error::Source secret scan failed or detected a secret; raw findings withheld from public logs."
+            exit 1
+          fi
+
+      - name: Build the pinned candidate
+        working-directory: candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker build --platform linux/amd64 --label "org.opencontainers.image.revision=$APPROVED_SHA" --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" -t v79-release:candidate .
+          test "$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' v79-release:candidate)" = "$APPROVED_SHA"
+          docker save -o "$RUNNER_TEMP/scan/image.tar" v79-release:candidate
+
+      - name: Scan final image for secrets and high or critical vulnerabilities
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! docker run --rm -v "$RUNNER_TEMP/scan:/reports" "$SCANNER" image --input /reports/image.tar --scanners secret --exit-code 1 --format json --output /reports/image-secrets.json >"$RUNNER_TEMP/image-secret-scan.log" 2>&1; then
+            echo "::error::Image secret scan failed or detected a secret; raw findings withheld."
+            exit 1
+          fi
+          if ! docker run --rm -v "$RUNNER_TEMP/scan:/reports" "$SCANNER" image --input /reports/image.tar --scanners vuln --severity HIGH,CRITICAL --exit-code 1 --format json --output /reports/image-vulnerabilities.json >"$RUNNER_TEMP/image-vulnerability-scan.log" 2>&1; then
+            echo "::error::Image vulnerability scan failed or detected high/critical findings."
+            if test -s "$RUNNER_TEMP/scan/image-vulnerabilities.json"; then
+              jq -r '.Results[]?.Vulnerabilities[]? | [.VulnerabilityID,.PkgName,.InstalledVersion,.FixedVersion,.Severity] | @tsv' "$RUNNER_TEMP/scan/image-vulnerabilities.json" | sort -u
+            fi
+            exit 1
+          fi
+          echo "Source and image security gates passed." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish exact SHA only after security gates
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+        shell: bash
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          tag="$image:$APPROVED_SHA"
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
+          # Refuse a known existing tag; the recorded digest, not a tag, is the deployment identity.
+          if docker manifest inspect "$tag" >/dev/null 2>&1; then
+            echo "::error::Exact-SHA tag already exists; review its recorded digest instead of replacing it."
+            exit 1
+          fi
+          docker tag v79-release:candidate "$tag"
+          docker push "$tag"
+          digest="$(docker buildx imagetools inspect "$tag" --format '{{json .Manifest.Digest}}' | jq -er 'select(test("^sha256:[a-f0-9]{64}$"))')"
+          printf 'Source: `%s`\n\nImmutable image: `%s@%s`\n' "$APPROVED_SHA" "$image" "$digest" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove disposable scan files
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/scan" "$RUNNER_TEMP/source-scan.log" "$RUNNER_TEMP/image-secret-scan.log" "$RUNNER_TEMP/image-vulnerability-scan.log"
