@@ -1,3 +1,4 @@
+import {retailIntegrationEnabled,processRetailDeliveryBatch} from './lib/retail-integration.js';
 import { config } from './lib/config.js';
 import { prisma } from './lib/prisma.js';
 import { recalculateTenant } from './modules/replenishment/service.js';
@@ -37,9 +38,18 @@ async function cycle() {
 
 await cycle();
 const interval = setInterval(cycle, config.REPLENISHMENT_INTERVAL_MINUTES * 60_000);
+let retailRunning:Promise<void>|null=null;
+function retailTick(){
+ if(!retailIntegrationEnabled||retailRunning)return;
+ retailRunning=processRetailDeliveryBatch().then(r=>{if(r.attempted)console.info('[retail-delivery]',r)}).catch(()=>console.error('[retail-delivery] batch unavailable')).finally(()=>{retailRunning=null});
+}
+const retailInterval=retailIntegrationEnabled?setInterval(retailTick,30000):null;
+retailTick();
 
 async function close() {
   clearInterval(interval);
+  if(retailInterval)clearInterval(retailInterval);
+  if(retailRunning)await retailRunning;
   await prisma.$disconnect();
   process.exit(0);
 }

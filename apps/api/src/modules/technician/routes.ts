@@ -7,7 +7,7 @@ import { businessNumber } from '../../lib/numbering.js';
 import { conflict, forbidden, notFound } from '../../lib/errors.js';
 import { requirePermission } from '../auth/context.js';
 import { postInventoryMovement } from '../inventory/service.js';
-import { consumeFifoCost } from '../inventory/costing.js';
+import { consumeRecordedFifoCost } from '../inventory/costing.js';
 import { writeAudit } from '../../lib/audit.js';
 import { emitEvent } from '../../lib/outbox.js';
 import { technicianItemSchema, technicianRequestSchema, technicianUseSchema } from './validation.js';
@@ -235,8 +235,9 @@ export async function technicianRoutes(app: FastifyInstance) {
         movementType: InventoryMovementType.TECHNICIAN_USE, quantity: body.quantity,
         referenceType: 'TECHNICIAN_USAGE', referenceId: usageId, performedBy: request.auth.userId,
         reason: 'Used on job ' + body.jobReference });
-      const unitCost = await consumeFifoCost(tx, { tenantId, locationId: mobile.id,
-        productVariantId: variant.id, quantity: body.quantity, fallbackUnitCost: variant.baseCost });
+      const recordedCost = await consumeRecordedFifoCost(tx, { tenantId, locationId: mobile.id,
+        productVariantId: variant.id, quantity: body.quantity });
+      const unitCost = recordedCost.unitCost;
       const usage = await tx.technicianUsage.create({ data: {
         id: usageId, tenantId, technicianUserId: request.auth.userId, locationId: mobile.id,
         productVariantId: variant.id, quantity: body.quantity, jobReference: body.jobReference,
@@ -248,7 +249,13 @@ export async function technicianRoutes(app: FastifyInstance) {
         after: { jobReference: body.jobReference, productVariantId: variant.id, quantity: body.quantity } });
       await emitEvent(tx, { tenantId, eventType: 'technician.stock_used',
         aggregateType: 'TechnicianUsage', aggregateId: usageId,
-        payload: { jobReference: body.jobReference, productVariantId: variant.id, quantity: body.quantity } });
+        payload: { jobReference: body.jobReference, productVariantId: variant.id,
+          quantity: new Prisma.Decimal(body.quantity).toString(), unitCost: unitCost.toString(),
+          costBasis: 'recorded-fifo-v1', costLayers: recordedCost.costLayers, totalCostMinor: recordedCost.totalCostMinor,
+          currency: (await tx.tenant.findUniqueOrThrow({where:{id:tenantId},select:{currency:true}})).currency,
+          serialNumberIds: body.serialNumberIds,
+          lotAllocations: body.lotAllocations.map(a=>({lotId:a.lotId,quantity:new Prisma.Decimal(a.quantity).toString()}))
+        } });
       return { id: usage.id, quantity: usage.quantity, jobReference: usage.jobReference, createdAt: usage.createdAt };
     });
   });

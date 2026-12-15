@@ -11,6 +11,12 @@ import { writeAudit } from '../../lib/audit.js';
 
 const D = (v: Prisma.Decimal.Value) => new Prisma.Decimal(v);
 
+// Blind counts must not disclose expected or variance quantities in any active response.
+function redactBlindCountLine<T extends { expectedQty: unknown; varianceQty: unknown }>(line: T) {
+  const { expectedQty: _expected, varianceQty: _variance, ...visible } = line;
+  return visible;
+}
+
 export async function stockCountRoutes(app: FastifyInstance) {
   app.post('/v1/stock-counts', { preHandler: requirePermission('inventory.count') }, async request => {
     const body = z.object({
@@ -33,7 +39,11 @@ export async function stockCountRoutes(app: FastifyInstance) {
         notes: body.notes, createdBy: request.auth.userId, startedAt: new Date()
       }});
       if (ids.length) await tx.stockCountLine.createMany({ data: ids.map(productVariantId => ({ stockCountId: count.id, productVariantId, expectedQty: balanceMap.get(productVariantId) ?? D(0) })) });
-      return tx.stockCount.findUnique({ where: { id: count.id }, include: { lines: { include: { productVariant: { include: { product: true } } } } } });
+      const created = await tx.stockCount.findUnique({ where: { id: count.id }, include: { lines: { include: { productVariant: { include: { product: true } } } } } });
+      if (created?.blind && created.status !== StockCountStatus.COMPLETED) {
+        return { ...created, lines: created.lines.map(redactBlindCountLine) };
+      }
+      return created;
     });
   });
 
@@ -47,7 +57,7 @@ export async function stockCountRoutes(app: FastifyInstance) {
     if (!count) throw notFound('Stock count not found');
     assertLocationAccess(request, count.locationId);
     if (count.blind && count.status !== StockCountStatus.COMPLETED) {
-      return { ...count, lines: count.lines.map(({ expectedQty: _expected, varianceQty: _variance, ...line }) => line) };
+      return { ...count, lines: count.lines.map(redactBlindCountLine) };
     }
     return count;
   });
@@ -61,7 +71,8 @@ export async function stockCountRoutes(app: FastifyInstance) {
     const line = await prisma.stockCountLine.findFirst({ where: { id: params.lineId, stockCountId: count.id } });
     if (!line) throw notFound('Stock count line not found');
     const counted = D(body.countedQty);
-    return prisma.stockCountLine.update({ where: { id: line.id }, data: { countedQty: counted, varianceQty: counted.minus(line.expectedQty), countedBy: request.auth.userId, countedAt: new Date(), notes: body.notes } });
+    const updated = await prisma.stockCountLine.update({ where: { id: line.id }, data: { countedQty: counted, varianceQty: counted.minus(line.expectedQty), countedBy: request.auth.userId, countedAt: new Date(), notes: body.notes } });
+    return count.blind ? redactBlindCountLine(updated) : updated;
   });
 
   app.post('/v1/stock-counts/:id/submit', { preHandler: requirePermission('inventory.count') }, async request => {

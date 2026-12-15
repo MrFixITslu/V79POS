@@ -1,0 +1,48 @@
+name: POS cumulative refund acceptance
+on:
+  push:
+    branches: [fix/pos-refund-rounding-20261212]
+permissions:
+  contents: read
+jobs:
+  candidate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: |
+          corepack enable
+          pnpm install --frozen-lockfile
+          pnpm db:generate
+          node --check apps/api/public/app.js
+          pnpm build
+          pnpm test
+          pnpm lint
+      - name: Build candidate and exercise exact image in isolation
+        run: |
+          set -euo pipefail
+          docker build --label "org.opencontainers.image.revision=$GITHUB_SHA" --build-arg "V79_SOURCE_COMMIT=$GITHUB_SHA" -t v79-pos-refund:ci .
+          db=$(docker run -d --network none --tmpfs /var/lib/postgresql/data -e POSTGRES_DB=refund_fixture -e POSTGRES_USER=fixture -e POSTGRES_PASSWORD=fixture postgres:17-alpine)
+          trap 'docker stop "$db"' EXIT
+          for n in {1..30}; do docker exec "$db" pg_isready -U fixture -h 127.0.0.1 -d refund_fixture && break; sleep 1; done
+          opts=(--rm --network "container:$db" --cap-drop ALL -e NODE_ENV=test -e DATABASE_URL=postgresql://fixture:fixture@127.0.0.1:5432/refund_fixture)
+          docker run "${opts[@]}" --entrypoint /app/node_modules/.bin/prisma v79-pos-refund:ci migrate deploy
+          docker run "${opts[@]}" -i -w /app/apps/api --entrypoint node v79-pos-refund:ci --input-type=module < scripts/refund-fixture.mjs
+          mkdir "$RUNNER_TEMP/retained"
+          cd "$RUNNER_TEMP/retained"
+          docker save v79-pos-refund:ci | gzip -1 > pos.tar.gz
+          docker image inspect --format '{{.Id}}' v79-pos-refund:ci > IMAGE_ID
+          echo "$GITHUB_SHA" > SOURCE_COMMIT
+          sha256sum pos.tar.gz > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pos-refund-verified
+          path: ${{ runner.temp }}/retained/
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
