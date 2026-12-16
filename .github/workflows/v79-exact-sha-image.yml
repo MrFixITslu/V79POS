@@ -23,7 +23,7 @@ concurrency:
 
 jobs:
   verify-image:
-    if: github.event_name == 'workflow_dispatch' || (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'review/exact-sha-image-delivery-20261213')
+    if: github.event_name == 'workflow_dispatch' || (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'review/exact-sha-immutable-run-tag-20261216')
     runs-on: ubuntu-latest
     timeout-minutes: 35
     permissions:
@@ -103,12 +103,12 @@ jobs:
         run: |
           set -euo pipefail
           image="ghcr.io/${GITHUB_REPOSITORY,,}"
-          tag="$image:$APPROVED_SHA"
+          tag="$image:${APPROVED_SHA}-run${GITHUB_RUN_ID}"
           printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
           # Refuse a known existing tag; the recorded digest, not a tag, is the deployment identity.
           if docker manifest inspect "$tag" >/dev/null 2>&1; then
-            echo "::error::Exact-SHA tag already exists; review its recorded digest instead of replacing it."
+            echo "::error::Immutable source-and-run tag already exists; refusing replacement."
             exit 1
           fi
           docker tag v79-release:candidate "$tag"
