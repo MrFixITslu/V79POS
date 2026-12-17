@@ -24,7 +24,7 @@ jobs:
       - run: pnpm test
       - run: pnpm lint
       - name: Build local image for isolated Compose CI
-        run: docker build --build-arg NODE_BASE=public.ecr.aws/docker/library/node:22-alpine -t v79pos:latest .
+        run: docker build -t v79pos:latest .
 
       - name: Validate production Compose stack
         run: |
