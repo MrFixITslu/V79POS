@@ -9,7 +9,7 @@ import { emitEvent } from '../../lib/outbox.js';
 import { writeAudit } from '../../lib/audit.js';
 import { assertLocationAccess, hasPermission, requirePermission } from '../auth/context.js';
 import { postInventoryMovement } from './service.js';
-import { consumeFifoCost } from './costing.js';
+import { dispatchTransferCost,receiveTransferCost } from './transferCostLineage.js';
 
 const stockQty = z.coerce.number().finite().min(0.0001).max(1000000000)
   .refine(value => Number(value.toFixed(4)) === value, 'Use at most four decimal places');
@@ -202,14 +202,7 @@ export async function transferRoutes(app: FastifyInstance) {
           referenceId: transfer.id,
           performedBy: request.auth.userId
         });
-        const cost = await consumeFifoCost(tx, {
-          tenantId: request.auth.tenantId,
-          locationId: transfer.fromLocationId,
-          productVariantId: line.productVariantId,
-          quantity: line.quantity,
-          fallbackUnitCost: line.productVariant.baseCost
-        });
-        await tx.stockTransferLine.update({ where: { id: line.id }, data: { unitCostSnapshot: cost } });
+        await dispatchTransferCost(tx,{tenantId:request.auth.tenantId,transferId:transfer.id,lineId:line.id});
       }
       const updated = await tx.stockTransfer.update({ where: { id: transfer.id }, data: { status: StockTransferStatus.IN_TRANSIT, dispatchedBy: request.auth.userId, dispatchedAt: new Date() } });
       await writeAudit(tx, { tenantId: request.auth.tenantId, actorUserId: request.auth.userId, action: 'inventory.transfer_dispatched', resourceType: 'StockTransfer', resourceId: transfer.id });
@@ -263,19 +256,7 @@ export async function transferRoutes(app: FastifyInstance) {
             reason: transfer.notes ?? 'Faulty hardware returned by technician'
           });
         }
-        await tx.inventoryCostLayer.create({
-          data: {
-            tenantId: request.auth.tenantId,
-            locationId: transfer.toLocationId,
-            productVariantId: line.productVariantId,
-            sourceType: 'STOCK_TRANSFER',
-            sourceId: transfer.id,
-            quantityReceived: line.quantity,
-            quantityRemaining: line.quantity,
-            unitCost: line.unitCostSnapshot,
-            receivedAt: new Date()
-          }
-        });
+        await receiveTransferCost(tx,{tenantId:request.auth.tenantId,transferId:transfer.id,lineId:line.id});
       }
       const updated = await tx.stockTransfer.update({ where: { id: transfer.id }, data: { status: StockTransferStatus.RECEIVED, receivedBy: request.auth.userId, receivedAt: new Date() } });
       await emitEvent(tx, { tenantId: request.auth.tenantId, eventType: 'inventory.transferred', aggregateType: 'StockTransfer', aggregateId: transfer.id, payload: { number: transfer.number, fromLocationId: transfer.fromLocationId, toLocationId: transfer.toLocationId } });

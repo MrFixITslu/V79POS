@@ -10,7 +10,7 @@ import { writeAudit } from '../../lib/audit.js';
 
 const D = (v: Prisma.Decimal.Value) => new Prisma.Decimal(v);
 
-async function expectedCash(tx: Prisma.TransactionClient, sessionId: string) {
+export async function expectedCash(tx: Prisma.TransactionClient, sessionId: string) {
   const session = await tx.registerSession.findUnique({ where: { id: sessionId } });
   if (!session) throw notFound('Register session not found');
 
@@ -42,7 +42,8 @@ export async function registerRoutes(app: FastifyInstance) {
   app.get('/v1/registers', { preHandler: requirePermission('register.read') }, async request => ({
     registers: await prisma.register.findMany({
       where: { tenantId: request.auth.tenantId, active: true, ...(request.auth.allLocations ? {} : { locationId: { in: [...request.auth.locationIds] } }) },
-      include: { location: true, sessions: { where: { status: RegisterSessionStatus.OPEN }, take: 1 } },
+      include: { location: true, sessions: { where: { status: RegisterSessionStatus.OPEN }, take: 1,
+        include: { _count: { select: { offlineRegisterLeases: { where: { reconciledAt: null } } } } } } },
       orderBy: { name: 'asc' }
     })
   }));
@@ -96,6 +97,8 @@ export async function registerRoutes(app: FastifyInstance) {
       const session = await tx.registerSession.findFirst({ where: { id, tenantId: request.auth.tenantId, status: RegisterSessionStatus.OPEN } });
       if (!session) throw notFound('Open register session not found');
       assertLocationAccess(request, session.locationId);
+      const unresolved = await tx.offlineRegisterLease.count({ where: { tenantId: request.auth.tenantId, registerSessionId: id, reconciledAt: null } });
+      if (unresolved) throw conflict('Reconcile all issued offline devices before closing this register');
       const expected = await expectedCash(tx, id);
       const variance = D(body.closingCash).minus(expected);
       const closed = await tx.registerSession.update({ where: { id }, data: {
@@ -109,9 +112,21 @@ export async function registerRoutes(app: FastifyInstance) {
 
   app.get('/v1/register-sessions/:id/reconciliation', { preHandler: requirePermission('register.read') }, async request => {
     const { id } = z.object({ id: z.string() }).parse(request.params);
-    const session = await prisma.registerSession.findFirst({ where: { id, tenantId: request.auth.tenantId }, include: { register: true, sales: { include: { payments: true, returns: { include: { refunds: true } } } }, cashMovements: true } });
-    if (!session) throw notFound('Register session not found');
-    assertLocationAccess(request, session.locationId);
-    return { session };
+    return serializable(async tx => {
+      const session = await tx.registerSession.findFirst({ where: { id, tenantId: request.auth.tenantId }, include: { register: true, sales: { include: { payments: true, returns: { include: { refunds: true } } } }, cashMovements: true } });
+      if (!session) throw notFound('Register session not found');
+      assertLocationAccess(request, session.locationId);
+      // Preserve the historical closure figures. Separately report the current
+      // ledger position, which can change when cash sales arrive after closure.
+      const currentExpected = await expectedCash(tx, id);
+      const lateOfflineSaleCount = session.closedAt
+        ? session.sales.filter(s => s.offline && s.createdAt > session.closedAt!).length
+        : 0;
+      return { session, reconciliation: {
+        currentExpectedCash: currentExpected,
+        currentCashVariance: session.closingCash === null ? null : session.closingCash.minus(currentExpected),
+        lateOfflineSaleCount
+      } };
+    });
   });
 }
